@@ -169,6 +169,16 @@ impl FeedbackQueue {
         }
     }
 
+    /// Put comments back at the front (they were taken but never delivered).
+    pub fn push_front(&self, items: Vec<FeedbackItem>) {
+        let mut queue = self.items.lock().unwrap();
+        let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        queue.retain(|q| !ids.contains(&q.id));
+        queue.splice(0..0, items);
+        drop(queue);
+        self.wake();
+    }
+
     fn wake(&self) {
         self.signal.send_modify(|v| *v = v.wrapping_add(1));
     }
@@ -206,22 +216,23 @@ impl FeedbackQueue {
 
     /// Wait until comments are available and take them. Ends early when the
     /// timeout elapses, the queue is closed, `cancel` is notified or a newer
-    /// wait starts. `on_listeners_changed` runs when listening starts and stops.
+    /// wait starts. `on_listen_start` runs once listening has started.
     pub async fn wait(
         &self,
         timeout: Duration,
         cancel: &Notify,
-        on_listeners_changed: impl Fn() + Sync,
+        on_listen_start: impl FnOnce(),
     ) -> WaitOutcome {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // wake older waiters so they notice they are superseded
         self.wake();
         let mut changes = self.signal.subscribe();
-        let _guard = ListenerGuard::new(self, &on_listeners_changed);
+        let _guard = ListenerGuard::new(self, on_listen_start);
         let current = || self.generation.load(Ordering::SeqCst) == generation;
         let deadline = tokio::time::Instant::now() + timeout;
         let cancelled = cancel.notified();
         tokio::pin!(cancelled);
+        let mut waited = false;
         loop {
             // `changes` was marked as seen before these checks, so a push in between is not missed.
             if !current() {
@@ -231,22 +242,47 @@ impl FeedbackQueue {
                 return WaitOutcome::Closed;
             }
             if self.len() > 0 {
-                tokio::select! {
-                    () = tokio::time::sleep(BATCH_GRACE) => {}
-                    () = &mut cancelled => return WaitOutcome::Cancelled,
-                }
-                if !current() {
-                    return WaitOutcome::Superseded;
+                // Coalesce bursts pushed while actively waiting; comments already queued
+                // when `wait` starts (or an immediate `timeout == 0` poll) return right away.
+                if waited && !timeout.is_zero() {
+                    let grace_deadline = tokio::time::Instant::now() + BATCH_GRACE;
+                    loop {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(grace_deadline) => break,
+                            () = &mut cancelled => return WaitOutcome::Cancelled,
+                            _ = changes.changed() => {
+                                if !current() {
+                                    return WaitOutcome::Superseded;
+                                }
+                                if self.is_closed() {
+                                    return WaitOutcome::Closed;
+                                }
+                            }
+                        }
+                    }
+                    if !current() {
+                        return WaitOutcome::Superseded;
+                    }
+                    if self.is_closed() {
+                        return WaitOutcome::Closed;
+                    }
                 }
                 return WaitOutcome::Items(self.drain());
             }
             if timeout.is_zero() {
                 return WaitOutcome::TimedOut;
             }
+            waited = true;
             tokio::select! {
                 _ = changes.changed() => {}
                 () = &mut cancelled => return WaitOutcome::Cancelled,
                 () = tokio::time::sleep_until(deadline) => {
+                    if !current() {
+                        return WaitOutcome::Superseded;
+                    }
+                    if self.is_closed() {
+                        return WaitOutcome::Closed;
+                    }
                     let items = self.drain();
                     return if items.is_empty() { WaitOutcome::TimedOut } else { WaitOutcome::Items(items) };
                 }
@@ -257,21 +293,19 @@ impl FeedbackQueue {
 
 struct ListenerGuard<'a> {
     queue: &'a FeedbackQueue,
-    changed: &'a (dyn Fn() + Sync),
 }
 
 impl<'a> ListenerGuard<'a> {
-    fn new(queue: &'a FeedbackQueue, changed: &'a (dyn Fn() + Sync)) -> Self {
+    fn new(queue: &'a FeedbackQueue, on_start: impl FnOnce()) -> Self {
         queue.listeners.fetch_add(1, Ordering::SeqCst);
-        changed();
-        Self { queue, changed }
+        on_start();
+        Self { queue }
     }
 }
 
 impl Drop for ListenerGuard<'_> {
     fn drop(&mut self) {
         self.queue.listeners.fetch_sub(1, Ordering::SeqCst);
-        (self.changed)();
     }
 }
 
@@ -404,6 +438,30 @@ mod tests {
         let waiter = spawn_waiter(&q, Arc::new(Notify::new())).await;
         q.close();
         assert_eq!(waiter.await.unwrap(), WaitOutcome::Closed);
+    }
+
+    #[tokio::test]
+    async fn supersede_and_close_break_batch_grace_immediately() {
+        let q = Arc::new(FeedbackQueue::default());
+        let first = spawn_waiter(&q, Arc::new(Notify::new())).await;
+        q.push([item("c1")]);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let t0 = std::time::Instant::now();
+        let second = spawn_waiter(&q, Arc::new(Notify::new())).await;
+        assert_eq!(first.await.unwrap(), WaitOutcome::Superseded);
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "superseded waiter must exit BATCH_GRACE immediately"
+        );
+        assert_eq!(ids(&second.await.unwrap()), ["c1"]);
+    }
+
+    #[tokio::test]
+    async fn push_front_places_requeued_items_before_newer_ones() {
+        let q = FeedbackQueue::default();
+        q.push([item("c2")]);
+        q.push_front(vec![item("c1")]);
+        assert_eq!(ids(&wait(&q, 1).await), ["c1", "c2"]);
     }
 
     #[test]

@@ -4,7 +4,7 @@
  */
 import { onLocaleChange, t } from "../i18n";
 import { mergeLineRects, normalizeBox } from "../lib/geometry";
-import { findAll, type PageMatch, searchPages } from "../lib/search";
+import { type Folded, findAll, fold, type PageMatch, searchFoldedPages } from "../lib/search";
 import type { PageView, Viewer } from "../viewer";
 import { byId, h } from "./dom";
 import { placeRect } from "./marks";
@@ -16,12 +16,18 @@ let hits: PageMatch[] = [];
 let current = -1;
 let query = "";
 let runId = 0;
+let foldedVersion = -1;
+let foldedTexts: string[] = [];
+let foldedPages: Folded[] = [];
 /** Scroll to the current hit once its page has a text layer. */
 let pendingScroll = false;
+let prevFocus: HTMLElement | null = null;
 
 export const isSearchOpen = (): boolean => !bar.classList.contains("hidden");
 
 export function openSearch(): void {
+  if (!isSearchOpen())
+    prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const selected = window.getSelection()?.toString().trim();
   bar.classList.remove("hidden");
   if (selected && selected.length < 200 && !selected.includes("\n")) input.value = selected;
@@ -36,6 +42,8 @@ export function closeSearch(): void {
   hits = [];
   current = -1;
   clearHighlights();
+  if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
+  prevFocus = null;
 }
 
 /** Go to the next (+1) or previous (-1) match. */
@@ -45,9 +53,10 @@ export function step(direction: 1 | -1): void {
     return;
   }
   if (!hits.length) return;
+  const prev = current;
   current = (current + direction + hits.length) % hits.length;
   updateCount();
-  highlightAll();
+  updateCurrentHighlight(prev, current);
   reveal();
 }
 
@@ -61,9 +70,15 @@ async function run(raw: string, fromCurrentPage: boolean): Promise<void> {
     clearHighlights();
     return;
   }
-  const texts = await viewer.pageTexts();
-  if (id !== runId) return;
-  hits = searchPages(texts, query);
+  const version = viewer.version;
+  if (foldedVersion !== version) {
+    const texts = await viewer.pageTexts();
+    if (id !== runId) return;
+    foldedVersion = version;
+    foldedTexts = texts;
+    foldedPages = texts.map(fold);
+  }
+  hits = searchFoldedPages(foldedTexts, foldedPages, query);
   if (!hits.length) current = -1;
   else if (fromCurrentPage || current < 0) {
     const page = viewer.currentPage - 1;
@@ -93,44 +108,73 @@ function updateCount(): void {
 
 /** Text of a page's text layer with a map from offsets to text nodes. */
 function layerText(layer: HTMLElement): { text: string; nodes: { node: Text; start: number }[] } {
-  let text = "";
+  const parts: string[] = [];
+  let len = 0;
   const nodes: { node: Text; start: number }[] = [];
   const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     if (n.nodeType === Node.TEXT_NODE) {
-      nodes.push({ node: n as Text, start: text.length });
-      text += n.textContent ?? "";
+      const s = n.textContent ?? "";
+      nodes.push({ node: n as Text, start: len });
+      parts.push(s);
+      len += s.length;
     } else if ((n as Element).tagName === "BR") {
-      text += " ";
+      parts.push(" ");
+      len += 1;
     }
   }
-  return { text, nodes };
+  return { text: parts.join(""), nodes };
 }
 
 function locate(nodes: { node: Text; start: number }[], offset: number): [Text, number] | null {
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const entry = nodes[i];
+  let lo = 0;
+  let hi = nodes.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const entry = nodes[mid];
     if (entry && entry.start <= offset) {
-      return [entry.node, Math.min(offset - entry.start, entry.node.length)];
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return null;
+  const entry = best >= 0 ? nodes[best] : undefined;
+  return entry ? [entry.node, Math.min(offset - entry.start, entry.node.length)] : null;
 }
 
 function clearHighlights(): void {
   for (const el of document.querySelectorAll(".search-hit")) el.remove();
 }
 
+function updateCurrentHighlight(prev: number, next: number): void {
+  if (prev >= 0) {
+    for (const el of document.querySelectorAll(`.search-hit[data-hit="${prev}"]`)) {
+      el.classList.remove("current");
+    }
+  }
+  if (next >= 0) {
+    for (const el of document.querySelectorAll(`.search-hit[data-hit="${next}"]`)) {
+      el.classList.add("current");
+    }
+  }
+}
+
 function highlightPage(pv: PageView): void {
   for (const el of pv.overlay.querySelectorAll(".search-hit")) el.remove();
   if (!query || !pv.textLayer) return;
-  const onPage = hits.filter((hit) => hit.page === pv.index);
+  const onPage: { hit: PageMatch; globalIndex: number }[] = [];
+  for (let i = 0; i < hits.length; i++) {
+    const hit = hits[i];
+    if (hit && hit.page === pv.index) onPage.push({ hit, globalIndex: i });
+  }
   if (!onPage.length) return;
   const { text, nodes } = layerText(pv.textLayer);
   const local = findAll(text, query);
   const page = pv.el.getBoundingClientRect();
   const range = document.createRange();
-  for (const hit of onPage) {
+  for (const { hit, globalIndex } of onPage) {
     const match = local[hit.index];
     const start = match && locate(nodes, match[0]);
     const end = match && locate(nodes, match[1]);
@@ -138,9 +182,10 @@ function highlightPage(pv: PageView): void {
     range.setStart(...start);
     range.setEnd(...end);
     const boxes = [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5);
-    const isCurrent = hits[current] === hit;
+    const isCurrent = globalIndex === current;
     for (const r of mergeLineRects(boxes.map((b) => normalizeBox(b, page)))) {
       const el = h("div", `search-hit${isCurrent ? " current" : ""}`);
+      el.dataset.hit = String(globalIndex);
       placeRect(el, r);
       pv.overlay.append(el);
     }

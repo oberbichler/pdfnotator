@@ -12,7 +12,12 @@
 //! - [`remote`]: optional LAN server that shows the UI on a tablet (pen annotation)
 
 #![doc(html_no_source)]
+// this crate is an application: its docs (`cargo doc --document-private-items`)
+// are for its developers and link the private modules
+#![allow(rustdoc::private_intra_doc_links)]
 
+#[cfg(test)]
+mod bench;
 mod bridge;
 mod commands;
 mod document;
@@ -26,7 +31,8 @@ mod session;
 mod typst;
 
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use session::Session;
@@ -104,14 +110,23 @@ fn run_viewer(port: u16, file: Option<String>) {
 
     let session = Session::new(port);
     let exit_session = session.clone();
+    // a fresh start: agents may restart the app again
+    let _ = std::fs::remove_file(paths::closed_marker(port));
+    let signalled = Arc::new(AtomicBool::new(false));
+    let exit_signalled = signalled.clone();
+    let server_drained: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let exit_drained = server_drained.clone();
     let remote = Arc::new(remote::Remote::default());
+    let exit_remote = remote.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(session.clone())
         .manage(remote.clone())
         .invoke_handler(tauri::generate_handler![
             commands::open_document,
             commands::close_document,
+            commands::reveal_document,
             commands::read_pdf,
             commands::get_status,
             commands::submit_feedback,
@@ -124,10 +139,14 @@ fn run_viewer(port: u16, file: Option<String>) {
         .setup(move |app| {
             session.set_sink(Arc::new(app.handle().clone()));
             match listener {
-                Ok(listener) => serve(&session, listener)?,
-                Err(e) => session.set_server_error(format!("port {port} unavailable: {e}")),
+                Ok(listener) => serve(&session, listener, server_drained)?,
+                Err(e) => {
+                    *server_drained.0.lock().unwrap() = true;
+                    server_drained.1.notify_all();
+                    session.set_server_error(format!("port {port} unavailable: {e}"));
+                }
             }
-            exit_on_signal(app.handle().clone(), session.clone());
+            exit_on_signal(app.handle().clone(), signalled);
             // PDFNOTATOR_REMOTE=1: share with tablets right away and print the pairing URL
             if std::env::var("PDFNOTATOR_REMOTE").is_ok_and(|v| v == "1") {
                 let (handle, session, remote) = (app.handle().clone(), session.clone(), remote.clone());
@@ -165,30 +184,55 @@ fn run_viewer(port: u16, file: Option<String>) {
                 });
             }
         }
-        tauri::RunEvent::Exit => exit_session.shutdown(),
+        tauri::RunEvent::Exit => {
+            // closing the window or ⌘Q ends the review; a signal (update, logout) does not
+            let by_user = !exit_signalled.load(Ordering::SeqCst);
+            if by_user {
+                let _ = std::fs::write(paths::closed_marker(port), b"");
+            }
+            exit_remote.stop();
+            exit_session.shutdown(by_user);
+            // let the HTTP server flush the woken responses to waiting agents
+            let (lock, cv) = &*exit_drained;
+            let guard = lock.lock().unwrap();
+            let _ = cv.wait_timeout_while(guard, Duration::from_millis(250), |done| !*done);
+        }
         _ => {}
     });
 }
 
-fn serve(session: &Arc<Session>, listener: TcpListener) -> std::io::Result<()> {
+fn serve(
+    session: &Arc<Session>,
+    listener: TcpListener,
+    drained: Arc<(Mutex<bool>, Condvar)>,
+) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     let session = session.clone();
+    let mut shutdown = session.shutdown_signal();
     tauri::async_runtime::spawn(async move {
         let result = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => axum::serve(listener, http::router(session.clone())).await,
+            Ok(listener) => {
+                axum::serve(listener, http::router(session.clone()))
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown.wait_for(|v| *v).await;
+                    })
+                    .await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = result {
             session.set_server_error(e.to_string());
         }
+        *drained.0.lock().unwrap() = true;
+        drained.1.notify_all();
     });
     Ok(())
 }
 
 /// Quit cleanly on SIGTERM/SIGINT/SIGHUP so `typst watch` children are stopped
-/// (otherwise they would outlive the app when it is killed or the session ends).
+/// and waiting agents are told to come back.
 #[cfg(unix)]
-fn exit_on_signal(app: tauri::AppHandle, session: Arc<Session>) {
+fn exit_on_signal(app: tauri::AppHandle, signalled: Arc<AtomicBool>) {
     use tokio::signal::unix::{SignalKind, signal};
     tauri::async_runtime::spawn(async move {
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
@@ -203,13 +247,13 @@ fn exit_on_signal(app: tauri::AppHandle, session: Arc<Session>) {
             _ = int.recv() => {}
             _ = hup.recv() => {}
         }
-        session.shutdown();
+        signalled.store(true, Ordering::SeqCst);
         app.exit(0);
     });
 }
 
 #[cfg(not(unix))]
-fn exit_on_signal(_app: tauri::AppHandle, _session: Arc<Session>) {}
+fn exit_on_signal(_app: tauri::AppHandle, _signalled: Arc<AtomicBool>) {}
 
 /// Ask an already running instance to open `file`. Returns `true` on success.
 fn hand_over(port: u16, file: &str) -> bool {

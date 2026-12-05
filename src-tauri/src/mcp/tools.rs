@@ -14,8 +14,9 @@ use tokio::sync::Notify;
 
 use std::fmt::Write as _;
 
-use super::text::{compile_note, details_content, feedback_content, quit_note, text};
+use super::text::{closed_note, compile_note, details_content, feedback_content, quit_note, text};
 use crate::document::{Document, WaitEnd, Waiter};
+use crate::feedback::FeedbackItem;
 use crate::session::Session;
 
 /// Below the ~60 s after which MCP clients commonly abort a tool call: an
@@ -164,6 +165,21 @@ pub fn task_duration(params: &Value) -> Duration {
 /// Execute a `tools/call` request for the agent session `client`. Tool errors
 /// are reported in the result (`isError: true`) as the MCP spec recommends.
 pub async fn call(session: &Arc<Session>, client: Option<&str>, params: &Value, cancel: &Notify) -> Value {
+    call_delivering(session, client, params, cancel).await.0
+}
+
+/// Comments a tool result hands to the agent, to put back if it never arrives.
+pub type Delivery = Option<(Arc<Document>, Vec<FeedbackItem>)>;
+
+/// [`call`], also returning the comments contained in the result (for MCP
+/// tasks, whose results can go unfetched).
+pub async fn call_delivering(
+    session: &Arc<Session>,
+    client: Option<&str>,
+    params: &Value,
+    cancel: &Notify,
+) -> (Value, Delivery) {
+    let mut delivery = None;
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let path = args.get("path").and_then(Value::as_str);
@@ -175,7 +191,11 @@ pub async fn call(session: &Arc<Session>, client: Option<&str>, params: &Value, 
                     client: client.map(str::to_owned),
                     name: session.agent_name(client),
                 };
-                Ok(wait_for_feedback(&doc, &args, cancel, waiter).await)
+                let (content, items) = wait_for_feedback(&doc, &args, cancel, waiter).await;
+                if !items.is_empty() {
+                    delivery = Some((doc, items));
+                }
+                Ok(content)
             }
             Err(e) => Err(e),
         },
@@ -184,16 +204,17 @@ pub async fn call(session: &Arc<Session>, client: Option<&str>, params: &Value, 
             Err(e) => Err(e),
         },
         "get_comments" => match resolve_or_reopen(session, path).await {
-            Ok(doc) => get_comments(&doc, &args),
+            Ok(doc) => get_comments(&doc, &args).await,
             Err(e) => Err(e),
         },
         "viewer_status" => Ok(viewer_status(session, path)),
         _ => Err(format!("unknown tool: {name}")),
     };
-    match result {
+    let value = match result {
         Ok(content) => json!({ "content": content, "isError": false }),
         Err(e) => json!({ "content": [text(e)], "isError": true }),
-    }
+    };
+    (value, delivery)
 }
 
 /// The document for `path`; if pdfnotator was restarted (or the tab closed by
@@ -204,22 +225,24 @@ async fn resolve_or_reopen(session: &Arc<Session>, path: Option<&str>) -> Result
         Ok(doc) => return Ok(doc),
         Err(e) => e,
     };
-    let Some(raw) = path.filter(|p| std::path::Path::new(p).is_file()) else {
+    let Some(raw) = path.map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned) else {
         return Err(err);
     };
-    let (session, raw) = (Arc::clone(session), raw.to_owned());
-    tokio::task::spawn_blocking(move || session.open(&raw, None))
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|(doc, _)| doc)
+    let session = Arc::clone(session);
+    tokio::task::spawn_blocking(move || {
+        let normalized = crate::paths::normalize(&raw).map_err(|_| err.clone())?;
+        if !normalized.is_file() {
+            return Err(err);
+        }
+        session.open(&raw, None).map(|(doc, _)| doc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Path the agent should pass in follow-up calls.
 fn doc_path(doc: &Document) -> String {
-    doc.source()
-        .or_else(|| doc.pdf())
-        .map(|p| p.display().to_string())
-        .unwrap_or_default()
+    doc.display_path()
 }
 
 async fn open_pdf(session: &Arc<Session>, args: &Value) -> Result<Vec<Value>, String> {
@@ -253,37 +276,50 @@ async fn open_pdf(session: &Arc<Session>, args: &Value) -> Result<Vec<Value>, St
     ))])
 }
 
-async fn wait_for_feedback(doc: &Document, args: &Value, cancel: &Notify, waiter: Waiter) -> Vec<Value> {
+/// Wait for comments. Returns the result content and the comments in it.
+async fn wait_for_feedback(
+    doc: &Document,
+    args: &Value,
+    cancel: &Notify,
+    waiter: Waiter,
+) -> (Vec<Value>, Vec<FeedbackItem>) {
     let timeout = args
         .get("timeout_seconds")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_WAIT, Duration::from_secs)
         .min(MAX_WAIT);
+    let path = doc_path(doc);
+    let only = |s: String| (vec![text(s)], Vec::new());
     let items = match doc.wait_for_feedback_as(timeout, cancel, waiter).await {
         Ok(items) => items,
-        Err(WaitEnd::Quit) => return vec![text(quit_note(&doc_path(doc)))],
-        Err(WaitEnd::Closed) => {
-            return vec![text(format!(
-                "The user closed {} in pdfnotator. The review is finished — stop calling wait_for_feedback.",
-                doc_path(doc)
-            ))];
-        }
+        Err(WaitEnd::Quit) => return only(quit_note(&path)),
+        Err(WaitEnd::Closed) => return only(closed_note(&path)),
         Err(WaitEnd::Superseded { by: None }) => {
-            return vec![text(
-                "A newer wait_for_feedback call for this document took over — ignore this result.",
-            )];
+            return only(
+                "A newer wait_for_feedback call for this document took over — ignore this result.".into(),
+            );
         }
         Err(WaitEnd::Superseded { by: Some(agent) }) => {
-            return vec![text(format!(
-                "{agent} is now waiting for feedback on {} — it took this document over. Stop calling \
-                 wait_for_feedback for it and tell the user, unless they ask you to take it back.",
-                doc_path(doc)
-            ))];
+            return only(format!(
+                "{agent} is now waiting for feedback on {path} — it took this document over. Stop calling \
+                 wait_for_feedback for it and tell the user, unless they ask you to take it back."
+            ));
         }
-        Err(WaitEnd::Cancelled) => return vec![text("Cancelled.")],
+        Err(WaitEnd::Cancelled) => return only("Cancelled.".into()),
         Err(WaitEnd::TimedOut) => Vec::new(),
     };
-    feedback_content(&items, &doc.status(), &image_dir())
+    let status = doc.status();
+    let has_images = items.iter().any(|i| i.image.is_some());
+    let content = if has_images {
+        let items_clone = items.clone();
+        let dir = image_dir();
+        tokio::task::spawn_blocking(move || feedback_content(&items_clone, &status, &dir))
+            .await
+            .unwrap_or_default()
+    } else {
+        feedback_content(&items, &status, &image_dir())
+    };
+    (content, items)
 }
 
 async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
@@ -307,7 +343,7 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
     ))]
 }
 
-fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
+async fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
     let ids: Vec<String> = args
         .get("ids")
         .and_then(Value::as_array)
@@ -323,11 +359,20 @@ fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String> {
             doc_path(doc)
         ));
     }
-    let mut content = details_content(&found, &image_dir());
-    let missing: Vec<&String> = ids
+    let missing: Vec<String> = ids
         .iter()
         .filter(|id| !found.iter().any(|f| &f.id == *id))
+        .cloned()
         .collect();
+    let has_images = found.iter().any(|i| i.image.is_some());
+    let mut content = if has_images {
+        let dir = image_dir();
+        tokio::task::spawn_blocking(move || details_content(&found, &dir))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        details_content(&found, &image_dir())
+    };
     if !missing.is_empty() {
         content.push(text(format!("Unknown ids: {missing:?}")));
     }
@@ -363,8 +408,24 @@ fn viewer_status(session: &Session, path: Option<&str>) -> Vec<Value> {
     vec![text(out.trim_start().to_owned())]
 }
 
+/// Screenshots for clients without image support. A fresh directory per run,
+/// only accessible to the user: the shared temp dir is writable by everyone,
+/// and a planted symlink there could redirect the write.
 fn image_dir() -> PathBuf {
-    std::env::temp_dir().join("pdfnotator")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("pdfnotator-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // `create` (not `create_all`) fails if something already exists there
+        if let Err(e) = builder.create(&dir) {
+            eprintln!("pdfnotator: cannot create {}: {e}", dir.display());
+        }
+        dir
+    })
+    .clone()
 }
 
 #[cfg(test)]
@@ -541,13 +602,31 @@ mod tests {
         while doc.feedback.listeners() == 0 {
             tokio::task::yield_now().await;
         }
-        session.shutdown(); // app quits (update, Cmd+Q, logout)
+        session.shutdown(false); // app quits (update, signal, logout)
         let text = result_text(&waiter.await.unwrap());
         assert!(
             text.contains("was quit") && text.contains("Call wait_for_feedback again"),
             "{text}"
         );
         assert!(!text.contains("stop calling"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn screenshots_go_to_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = image_dir();
+        assert_eq!(dir, image_dir(), "one directory per run");
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pdfnotator-")
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[tokio::test]

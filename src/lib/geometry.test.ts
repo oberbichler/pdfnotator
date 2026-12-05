@@ -18,6 +18,9 @@ describe("geometry", () => {
     expect(normalizeBox({ left: 150, top: 150, width: 50, height: 40 }, page)).toEqual([
       0.25, 0.25, 0.25, 0.1,
     ]);
+    expect(
+      normalizeBox({ left: 10, top: 10, width: 10, height: 10 }, { left: 0, top: 0, width: 0, height: 0 }),
+    ).toEqual([0, 0, 0, 0]);
   });
 
   it("detects tiny rects in pixels", () => {

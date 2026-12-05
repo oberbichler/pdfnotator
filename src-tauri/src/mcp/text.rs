@@ -26,6 +26,14 @@ pub fn quit_note(path: &str) -> String {
     )
 }
 
+/// Result of a wait that ended because the user closed the document or pdfnotator.
+pub fn closed_note(path: &str) -> String {
+    format!(
+        "The user closed {path} in pdfnotator. The review is finished — stop calling wait_for_feedback. If \
+         the user asks to continue later, call open_pdf again."
+    )
+}
+
 const REVIEW_PROMPT: &str = "\
 Open {FILE} in pdfnotator (call `open_pdf` with the absolute path of the .typ source if there is one) and \
 pair-design it with me: loop `wait_for_feedback` → edit the source → `reply` (summary + resolved_ids) → \
@@ -81,10 +89,14 @@ pub fn shorten(s: &str, limit: usize) -> (String, bool) {
         return (s.to_owned(), false);
     }
     let cut: String = s.chars().take(limit).collect();
+    // break after the last whitespace in the second half (as a char position:
+    // `&nbsp;` and other spaces are several bytes long)
     let cut = cut
-        .rfind(char::is_whitespace)
-        .filter(|&i| i > limit / 2)
-        .map_or(cut.as_str(), |i| &cut[..i]);
+        .char_indices()
+        .enumerate()
+        .filter(|&(n, (_, c))| n > limit / 2 && c.is_whitespace())
+        .last()
+        .map_or(cut.as_str(), |(_, (i, _))| &cut[..i]);
     let rest = s.chars().count() - cut.chars().count();
     (format!("{} … [+{rest} chars]", cut.trim_end()), true)
 }
@@ -219,7 +231,8 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
     let mut blocks = Vec::new();
     if let Some(full_png) = item.image.as_deref() {
         // keep the full-resolution screenshot on disk for clients without image support
-        if let Some(file) = save_png(full_png, &item.id, image_dir) {
+        // On `get_comments` (Detail::Full), reuse the PNG already written on delivery.
+        if let Some(file) = save_png(full_png, &item.id, image_dir, !full) {
             let _ = writeln!(s, "Screenshot file: {}", file.display());
         }
         let shown = if full {
@@ -232,7 +245,7 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
         if let Some(file) = item
             .clean
             .as_deref()
-            .and_then(|png| save_png(png, &format!("{}-clean", item.id), image_dir))
+            .and_then(|png| save_png(png, &format!("{}-clean", item.id), image_dir, !full))
         {
             let _ = writeln!(s, "Without the sketch: {}", file.display());
         }
@@ -311,12 +324,16 @@ fn describe_shape(shape: &FeedbackShape, full: bool) -> (String, bool) {
     (line, cut)
 }
 
-fn save_png(b64: &str, id: &str, dir: &Path) -> Option<std::path::PathBuf> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+fn save_png(b64: &str, id: &str, dir: &Path, overwrite: bool) -> Option<std::path::PathBuf> {
     let file = dir.join(format!("{}.png", sanitize(id)));
-    std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&file, bytes))
-        .ok()?;
+    if !overwrite && file.is_file() {
+        return Some(file);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if !dir.is_dir() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    std::fs::write(&file, bytes).ok()?;
     Some(file)
 }
 
@@ -421,6 +438,44 @@ mod tests {
         assert_eq!(s, "alpha beta … [+12 chars]");
         let (s, _) = shorten("ääääääääää", 4); // multi-byte safe
         assert!(s.starts_with("ääää"));
+        // multibyte whitespace (&nbsp;) in the first half must not be mistaken for second half
+        let (s, cut) = shorten("ää\u{a0}bbbbbbbbbb", 8);
+        assert!(cut);
+        assert!(s.starts_with("ää\u{a0}bbbbb"));
+    }
+
+    #[test]
+    fn details_content_reuses_cached_png_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut area = item("c8");
+        area.kind = FeedbackKind::Area;
+        area.image = Some(base64::engine::general_purpose::STANDARD.encode(b"FULL"));
+        feedback_content(&[area.clone()], &status(), dir.path());
+        let file = dir.path().join("c8.png");
+        assert_eq!(std::fs::read(&file).unwrap(), b"FULL");
+        // Overwrite disk file with sentinel to prove Detail::Full reuses it without rewriting
+        std::fs::write(&file, b"CACHED").unwrap();
+        let _ = details_content(&[area], dir.path());
+        assert_eq!(std::fs::read(&file).unwrap(), b"CACHED");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn shorten_never_panics_on_arbitrary_unicode(s in "\\PC{0,300}", limit in 1usize..100) {
+            let (out, cut) = shorten(&s, limit);
+            if cut {
+                proptest::prop_assert!(out.contains("… [+"));
+            } else {
+                proptest::prop_assert_eq!(out, s);
+            }
+        }
+
+        #[test]
+        fn sanitize_stays_within_directory_and_length(id in "\\PC{0,200}") {
+            let clean = sanitize(&id);
+            proptest::prop_assert!(clean.len() <= 64);
+            proptest::prop_assert!(!clean.contains('/') && !clean.contains('\\') && !clean.contains(".."));
+        }
     }
 
     #[test]

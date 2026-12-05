@@ -192,4 +192,16 @@ describe("text notes", () => {
     expect(isAccidental(note, A4)).toBe(false);
     expect(isAccidental({ ...note, label: " " }, A4)).toBe(true);
   });
+
+  it("computes bounds for huge strokes without overflowing the call stack", () => {
+    const points: [number, number][] = Array.from({ length: 150_000 }, (_, i) => [
+      (i % 1000) / 1000,
+      Math.floor(i / 1000) / 150,
+    ]);
+    const [x, y, w, h] = sketchBounds([{ type: "pen", points }], A4, 0);
+    expect(x).toBe(0);
+    expect(y).toBe(0);
+    expect(w).toBeCloseTo(0.999);
+    expect(h).toBeCloseTo(149 / 150);
+  });
 });

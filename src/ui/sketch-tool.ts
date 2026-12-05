@@ -29,7 +29,7 @@ import type { PageView, Viewer } from "../viewer";
 import { textInRect } from "./area-tool";
 import { closeComposer, isComposerOpen, openComposer } from "./composer";
 import { setTool } from "./dock";
-import { h } from "./dom";
+import { h, isMac } from "./dom";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -43,12 +43,14 @@ interface Pending {
 let viewer: Viewer;
 let pending: Pending | null = null;
 let current: Shape | null = null;
+let currentEl: SVGPathElement | null = null;
 /** Shapes taken back with undo (newest last), and the page they were on. */
 let undone: { pv: PageView; shapes: Shape[] } | null = null;
 /** A pen (Apple Pencil) was used: from then on fingers scroll instead of drawing. */
 let penSeen = false;
 /** Input for a note being typed, with the point it was placed at. */
 let note: { input: HTMLInputElement; at: Point } | null = null;
+let measureCtx: CanvasRenderingContext2D | null | undefined;
 
 const pageSize = (pv: PageView): PageSize => ({ w: pv.w, h: pv.h });
 
@@ -62,23 +64,24 @@ export function sketchSvg(shapes: readonly Shape[], page: PageSize, cls: string)
   return svg;
 }
 
+function shapeElement(s: Shape, page: PageSize): SVGElement {
+  if (s.type === "text") {
+    const text = document.createElementNS(SVG_NS, "text");
+    const [x, y] = textOrigin(s, page);
+    text.setAttribute("x", String(x));
+    text.setAttribute("y", String(y));
+    text.style.font = TEXT_FONT;
+    text.textContent = s.label ?? "";
+    return text;
+  }
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", shapePath(s, page));
+  return path;
+}
+
 function fillSvg(svg: SVGSVGElement, shapes: readonly Shape[], page: PageSize): void {
-  svg.replaceChildren(
-    ...shapes.map((s) => {
-      if (s.type === "text") {
-        const text = document.createElementNS(SVG_NS, "text");
-        const [x, y] = textOrigin(s, page);
-        text.setAttribute("x", String(x));
-        text.setAttribute("y", String(y));
-        text.style.font = TEXT_FONT;
-        text.textContent = s.label ?? "";
-        return text;
-      }
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("d", shapePath(s, page));
-      return path;
-    }),
-  );
+  svg.setAttribute("viewBox", `0 0 ${page.w} ${page.h}`);
+  svg.replaceChildren(...shapes.map((s) => shapeElement(s, page)));
 }
 
 /** Paint shapes on a canvas whose transform maps page points. */
@@ -97,10 +100,12 @@ function paint(ctx: CanvasRenderingContext2D, shapes: readonly Shape[], page: Pa
 
 /** Width of a note in points. */
 function measure(label: string): number {
-  const ctx = document.createElement("canvas").getContext("2d");
-  if (!ctx) return label.length * TEXT_PT * 0.6;
-  ctx.font = TEXT_FONT;
-  return ctx.measureText(label).width;
+  if (measureCtx === undefined) {
+    measureCtx = document.createElement("canvas").getContext("2d");
+    if (measureCtx) measureCtx.font = TEXT_FONT;
+  }
+  if (!measureCtx) return label.length * TEXT_PT * 0.6;
+  return measureCtx.measureText(label).width;
 }
 
 /** A sketch is waiting for its comment. */
@@ -122,6 +127,7 @@ function dropLayer(): void {
   pending?.hint.remove();
   pending = null;
   current = null;
+  currentEl = null;
   syncHistory();
 }
 
@@ -190,7 +196,8 @@ function sketchOn(pv: PageView): Pending {
   if (pending && (pending.pv !== pv || !pending.layer.isConnected)) clearSketch();
   if (!pending) {
     const layer = sketchSvg([], pageSize(pv), "sketch-layer");
-    const hint = h("button", "sketch-hint", t(penSeen ? "sketch.hintTouch" : "sketch.hint"));
+    const rawHint = t(penSeen ? "sketch.hintTouch" : "sketch.hint");
+    const hint = h("button", "sketch-hint", isMac ? rawHint : rawHint.replace(/⌘/g, "Ctrl+"));
     hint.type = "button";
     hint.hidden = true;
     // tablets have no keyboard to start typing: tap the hint instead
@@ -244,14 +251,19 @@ export function placeNote(pv: PageView, p: Point): void {
   input.style.left = `${p[0] * 100}%`;
   input.style.top = `${p[1] * 100}%`;
   // the same size on screen as on paper
-  input.style.fontSize = `${(TEXT_PT * pv.el.getBoundingClientRect().width) / pv.w}px`;
-  input.addEventListener("input", () => (input.style.width = `${input.value.length + 1}ch`));
+  const pxScale = pv.el.getBoundingClientRect().width / (pv.w || 1);
+  input.style.fontSize = `${TEXT_PT * pxScale}px`;
+  input.addEventListener("input", () => {
+    const px = Math.ceil((measure(input.value || "M") + TEXT_PT * 0.8) * pxScale);
+    input.style.width = `${Math.max(24, px)}px`;
+  });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
       commitNote();
     } else if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       dropNote();
       if (!pending?.shapes.length) clearSketch();
     }
@@ -273,13 +285,21 @@ export function beginShape(pv: PageView, p: Point): void {
   if (!pending) return;
   current = { type: state.shape, points: [p] };
   pending.shapes.push(current);
-  redraw();
+  const page = pageSize(pending.pv);
+  pending.layer.setAttribute("viewBox", `0 0 ${page.w} ${page.h}`);
+  const el = shapeElement(current, page);
+  pending.layer.append(el);
+  currentEl = el instanceof SVGPathElement ? el : null;
+  pending.hint.hidden = true;
+  syncHistory();
 }
 
 export function extendCurrent(p: Point): void {
   if (!current || !pending) return;
-  extendShape(current, p, pageSize(pending.pv));
-  redraw();
+  const page = pageSize(pending.pv);
+  extendShape(current, p, page);
+  if (currentEl) currentEl.setAttribute("d", shapePath(current, page));
+  else redraw();
 }
 
 /** Finish the shape being drawn; `cancel` drops it. */
@@ -287,6 +307,7 @@ export function endShape(cancel = false): void {
   if (!current || !pending) return;
   const shape = current;
   current = null;
+  currentEl = null;
   if (cancel || isAccidental(shape, pageSize(pending.pv))) pending.shapes.pop();
   else undone = null; // a new shape starts a new history
   if (pending.shapes.length) redraw();
@@ -302,10 +323,16 @@ function capture(el: Element, pointerId: number): void {
   }
 }
 
+/** Sync active sketch layer viewBox if page dimensions changed after a PDF reload. */
+export function syncSketchLayout(): void {
+  if (pending) redraw();
+}
+
 export function attachSketchTool(pv: PageView): void {
   const overlay = pv.overlay;
   const toPage = (e: PointerEvent): Point => {
     const r = pv.el.getBoundingClientRect();
+    if (!r.width || !r.height) return [0, 0];
     return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
   };
 

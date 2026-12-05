@@ -80,7 +80,7 @@ export function initDock(viewer: Viewer): { onPageChange: (page: number, count: 
     }
   });
   pageInput.addEventListener("blur", () => {
-    pageInput.value = String(viewer.currentPage);
+    pageInput.value = viewer.pages.length ? String(viewer.currentPage) : "–";
   });
 
   initPinch(viewer);

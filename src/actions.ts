@@ -72,12 +72,32 @@ export async function resendComment(doc: DocState, id: string): Promise<void> {
   await sendDrafts(doc);
 }
 
+let openingCount = 0;
+
+function setLoading(file: string | null): void {
+  const pill = document.getElementById("loading-pill");
+  const text = document.getElementById("loading-pill-text");
+  if (!pill || !text) return;
+  if (file) {
+    text.textContent = t("loading.opening", { file });
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
+}
+
 /** Open a `.typ`/`.pdf` file in a tab. */
 export async function openDocument(path: string): Promise<void> {
+  const name = path.split(/[\\/]/).pop() || path;
+  openingCount++;
+  setLoading(name);
   try {
     await backend.openDocument(path);
   } catch (error) {
     toast(String(error), "error");
+  } finally {
+    openingCount = Math.max(0, openingCount - 1);
+    if (openingCount === 0) setLoading(null);
   }
 }
 

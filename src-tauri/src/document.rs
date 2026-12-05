@@ -2,13 +2,14 @@
 //! feedback queue between the user and the agent working on it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::events::{Emitter, name};
 use crate::feedback::{FeedbackItem, FeedbackQueue, WaitOutcome};
@@ -91,7 +92,19 @@ pub struct Waiter {
     pub name: Option<String>,
 }
 
-/// Removes a waiter when its wait ends (also if the call is dropped).
+/// Shared state for a document's single debounced file-reload worker thread.
+#[derive(Debug, Default)]
+struct ReloadState {
+    /// Next debounce deadline (`None` = idle).
+    pending_at: Option<Instant>,
+    /// Whether the single worker thread has been spawned.
+    worker_started: bool,
+    /// Set on [`Document::close`] so the worker exits cleanly.
+    stopped: bool,
+}
+
+/// Removes a waiter when its wait ends (also if the call is dropped) and emits
+/// one consistent status update after both `listeners` and `waiters` are updated.
 struct WaiterGuard<'a> {
     doc: &'a Document,
     token: u64,
@@ -100,6 +113,7 @@ struct WaiterGuard<'a> {
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.doc.waiters.lock().unwrap().retain(|(t, _)| *t != self.token);
+        self.doc.changed();
     }
 }
 
@@ -115,15 +129,20 @@ pub struct Document {
     emitter: Arc<Emitter>,
     on_change: OnChange,
     version: AtomicU64,
-    reload_generation: AtomicU64,
-    compiles: AtomicU64,
+    /// Single coalescing debouncer for filesystem events (avoids spawning a thread per event).
+    reload: Arc<(Mutex<ReloadState>, Condvar)>,
+    /// Monotonic compile counter + condvar for synchronous `start_typst` wait.
+    compile_wait: (Mutex<u64>, Condvar),
+    /// Async compile notification for `settle_compile`.
+    compile_tx: watch::Sender<u64>,
+    last_compiled: Mutex<Option<Instant>>,
     /// Agents in `wait_for_feedback`, oldest first, with a token per wait.
     waiters: Mutex<Vec<(u64, Waiter)>>,
     /// The newest wait's agent: who superseded the older ones.
     latest_waiter: Mutex<Waiter>,
     next_wait: AtomicU64,
     /// Closed because the app quits, not because the user closed the tab.
-    quitting: std::sync::atomic::AtomicBool,
+    quitting: AtomicBool,
 }
 
 impl std::fmt::Debug for Document {
@@ -144,12 +163,14 @@ impl Document {
             emitter,
             on_change,
             version: AtomicU64::new(0),
-            reload_generation: AtomicU64::new(0),
-            compiles: AtomicU64::new(0),
+            reload: Arc::new((Mutex::new(ReloadState::default()), Condvar::new())),
+            compile_wait: (Mutex::new(0), Condvar::new()),
+            compile_tx: watch::channel(0).0,
+            last_compiled: Mutex::new(None),
             waiters: Mutex::default(),
             latest_waiter: Mutex::default(),
             next_wait: AtomicU64::new(0),
-            quitting: std::sync::atomic::AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
         })
     }
 
@@ -186,6 +207,14 @@ impl Document {
 
     pub fn source(&self) -> Option<PathBuf> {
         self.inner.lock().unwrap().source.clone()
+    }
+
+    /// Path as the agent should pass it (`.typ` source if compiled by pdfnotator, else `.pdf`).
+    pub fn display_path(&self) -> String {
+        self.source()
+            .or_else(|| self.pdf())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
     }
 
     /// Does `path` (canonical `.typ` or `.pdf`) refer to this document?
@@ -285,45 +314,106 @@ impl Document {
         Ok(watcher)
     }
 
-    /// Debounce change events and wait for a stable file size, then notify the UI.
+    /// Debounce change events on one reusable worker thread per document and wait
+    /// for a stable file size, then notify the UI.
     fn schedule_reload(self: &Arc<Self>) {
-        let generation = self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let doc = Arc::clone(self);
+        let (lock, cv) = &*self.reload;
+        let should_spawn = {
+            let mut state = lock.lock().unwrap();
+            if state.stopped {
+                return;
+            }
+            state.pending_at = Some(Instant::now() + RELOAD_DEBOUNCE);
+            cv.notify_one();
+            if state.worker_started {
+                false
+            } else {
+                state.worker_started = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let reload = Arc::clone(&self.reload);
         std::thread::spawn(move || {
-            let current = || doc.reload_generation.load(Ordering::SeqCst) == generation;
-            std::thread::sleep(RELOAD_DEBOUNCE);
-            if !current() {
-                return;
-            }
-            let Some(pdf) = doc.pdf() else { return };
-            let mut last = None;
-            for _ in 0..20 {
-                let len = std::fs::metadata(&pdf).map(|m| m.len()).ok();
-                if len.is_some_and(|l| l > 0) && len == last {
-                    break;
+            let (lock, cv) = &*reload;
+            loop {
+                let mut state = lock.lock().unwrap();
+                loop {
+                    if state.stopped {
+                        return;
+                    }
+                    let Some(deadline) = state.pending_at else {
+                        state = cv.wait(state).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        state.pending_at = None;
+                        break;
+                    }
+                    let (guard, _) = cv.wait_timeout(state, deadline - now).unwrap();
+                    state = guard;
                 }
-                last = len;
-                std::thread::sleep(Duration::from_millis(60));
+                drop(state);
+
+                let Some(doc) = weak.upgrade() else {
+                    return;
+                };
+                let Some(pdf) = doc.pdf() else {
+                    continue;
+                };
+                // Wait briefly for a stable non-zero file size; abort early if a newer
+                // filesystem event arrives or the document is closed.
+                let mut last = None;
+                let mut superseded = false;
+                for _ in 0..20 {
+                    let len = std::fs::metadata(&pdf).map(|m| m.len()).ok();
+                    if len.is_some_and(|l| l > 0) && len == last {
+                        break;
+                    }
+                    last = len;
+                    let state = lock.lock().unwrap();
+                    let (state, _) = cv
+                        .wait_timeout_while(state, Duration::from_millis(60), |s| {
+                            !s.stopped && s.pending_at.is_none()
+                        })
+                        .unwrap();
+                    if state.stopped {
+                        return;
+                    }
+                    if state.pending_at.is_some() {
+                        superseded = true;
+                        break;
+                    }
+                }
+                if !superseded {
+                    let still_idle = {
+                        let s = lock.lock().unwrap();
+                        !s.stopped && s.pending_at.is_none()
+                    };
+                    if still_idle {
+                        let version = doc.version.fetch_add(1, Ordering::SeqCst) + 1;
+                        doc.emitter.emit(
+                            name::PDF_CHANGED,
+                            json!({ "doc": doc.id, "path": pdf.display().to_string(), "version": version }),
+                        );
+                    }
+                }
             }
-            if !current() {
-                return;
-            }
-            let version = doc.version.fetch_add(1, Ordering::SeqCst) + 1;
-            doc.emitter.emit(
-                name::PDF_CHANGED,
-                json!({ "doc": doc.id, "path": pdf.display().to_string(), "version": version }),
-            );
         });
     }
 
-    /// Start `typst watch` and block until the first compile finished.
+    /// Start `typst watch` and block until the first compile finished (or failed).
     fn start_typst(self: &Arc<Self>, typ: &Path, pdf: &Path, root: Option<&Path>) -> Result<(), String> {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.typst = None; // stops a previous watcher
             inner.compile_error = None;
         }
-        let before = self.compiles.load(Ordering::SeqCst);
+        let before = *self.compile_wait.0.lock().unwrap();
         let doc = Arc::downgrade(self);
         let watch = TypstWatch::spawn(typ, pdf, root, move |event| {
             if let Some(doc) = doc.upgrade() {
@@ -335,10 +425,9 @@ impl Document {
             inner.typst = Some(watch);
             inner.source = Some(typ.to_path_buf());
         }
-        let deadline = Instant::now() + FIRST_COMPILE_TIMEOUT;
-        while self.compiles.load(Ordering::SeqCst) == before && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(40));
-        }
+        let (lock, cv) = &self.compile_wait;
+        let guard = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(guard, FIRST_COMPILE_TIMEOUT, |c| *c == before);
         Ok(())
     }
 
@@ -348,7 +437,14 @@ impl Document {
             CompileEvent::Error(e) => Some(e),
         };
         self.inner.lock().unwrap().compile_error.clone_from(&error);
-        self.compiles.fetch_add(1, Ordering::SeqCst);
+        *self.last_compiled.lock().unwrap() = Some(Instant::now());
+        let next = {
+            let mut count = self.compile_wait.0.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        self.compile_wait.1.notify_all();
+        let _ = self.compile_tx.send(next);
         self.emitter.emit(
             name::COMPILE,
             json!({ "doc": self.id, "ok": error.is_none(), "error": error }),
@@ -359,14 +455,40 @@ impl Document {
     /// Give a compile triggered by a recent edit a moment to finish and return
     /// the current compile error (if pdfnotator compiles the document).
     pub async fn settle_compile(&self) -> Option<String> {
-        self.inner.lock().unwrap().typst.as_ref()?;
-        let before = self.compiles.load(Ordering::SeqCst);
-        for _ in 0..15 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.compiles.load(Ordering::SeqCst) != before {
-                break;
+        let (source, pdf, current_err) = {
+            let inner = self.inner.lock().unwrap();
+            inner.typst.as_ref()?;
+            (
+                inner.source.clone(),
+                inner.pdf.clone(),
+                inner.compile_error.clone(),
+            )
+        };
+        // Check if source file is newer than the PDF (compile still pending)
+        let source_newer = match (source.as_deref(), pdf.as_deref()) {
+            (Some(src), Some(pdf)) => {
+                let s_m = std::fs::metadata(src).and_then(|m| m.modified()).ok();
+                let p_m = std::fs::metadata(pdf).and_then(|m| m.modified()).ok();
+                matches!((s_m, p_m), (Some(s), Some(p)) if s > p)
             }
+            _ => false,
+        };
+        // Fast path: a clean compile just completed right before `reply` arrived
+        let just_compiled = self
+            .last_compiled
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if just_compiled && current_err.is_none() && !source_newer {
+            return None;
         }
+        let mut rx = self.compile_tx.subscribe();
+        let wait = if source_newer || current_err.is_some() {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(300)
+        };
+        let _ = tokio::time::timeout(wait, rx.changed()).await;
         self.inner.lock().unwrap().compile_error.clone()
     }
 
@@ -378,6 +500,7 @@ impl Document {
 
     /// Block until the user sends feedback, `timeout` elapses, the tab is
     /// closed, `cancel` fires or a newer wait for this document starts.
+    #[cfg(test)]
     pub async fn wait_for_feedback(
         &self,
         timeout: Duration,
@@ -387,8 +510,10 @@ impl Document {
             .await
     }
 
-    /// [`Self::wait_for_feedback`] for the agent `waiter` (shown in the UI;
-    /// tells a superseded wait whether another agent took over).
+    /// Block until the user sends feedback, `timeout` elapses, the tab is
+    /// closed, `cancel` fires or a newer wait for this document starts.
+    /// `waiter` is the agent (shown in the UI; tells a superseded wait whether
+    /// another agent took over).
     pub async fn wait_for_feedback_as(
         &self,
         timeout: Duration,
@@ -400,8 +525,8 @@ impl Document {
         self.waiters.lock().unwrap().push((token, waiter.clone()));
         let guard = WaiterGuard { doc: self, token };
         let outcome = self.feedback.wait(timeout, cancel, || self.changed()).await;
+        // WaiterGuard::drop removes the waiter and emits one consistent status update
         drop(guard);
-        self.changed();
         let items = match outcome {
             WaitOutcome::Items(items) => items,
             WaitOutcome::TimedOut => return Err(WaitEnd::TimedOut),
@@ -424,8 +549,17 @@ impl Document {
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         self.emitter
             .emit(name::FEEDBACK_DELIVERED, json!({ "doc": self.id, "ids": ids }));
-        self.changed();
         Ok(items)
+    }
+
+    /// Put comments back that were handed out but never reached the agent
+    /// (an MCP task result nobody fetched). They come before newer comments.
+    pub fn requeue(&self, items: Vec<FeedbackItem>) {
+        if items.is_empty() || self.feedback.is_closed() {
+            return;
+        }
+        self.feedback.push_front(items);
+        self.changed();
     }
 
     /// Delivered comments with these ids (latest version of each), in the requested order.
@@ -444,18 +578,23 @@ impl Document {
         );
     }
 
-    /// Stop background work and release waiting agents.
     /// Stop because the app quits: waiting agents are told to come back.
     pub fn quit(&self) {
         self.quitting.store(true, Ordering::SeqCst);
         self.close();
     }
 
+    /// Stop watching and release waiting agents.
     pub fn close(&self) {
         self.feedback.close();
-        let mut inner = self.inner.lock().unwrap();
-        inner.typst = None;
-        inner.watcher = None;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.typst = None;
+            inner.watcher = None;
+        }
+        let (lock, cv) = &*self.reload;
+        lock.lock().unwrap().stopped = true;
+        cv.notify_all();
     }
 }
 
@@ -573,5 +712,48 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("could not compile"), "{err}");
         doc.close();
+    }
+
+    #[tokio::test]
+    async fn requeued_comments_come_first() {
+        let (doc, _) = doc();
+        doc.submit(vec![item("c2")]);
+        doc.requeue(vec![item("c1")]);
+        let items = doc
+            .wait_for_feedback(Duration::from_secs(1), &tokio::sync::Notify::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["c1", "c2"]
+        );
+    }
+
+    #[test]
+    fn reload_burst_coalesces_on_single_worker() {
+        let (doc, sink) = doc();
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("a.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7 v0").unwrap();
+        doc.open(&pdf.canonicalize().unwrap(), DocKind::Pdf, None)
+            .unwrap();
+        sink.0.lock().unwrap().clear();
+
+        for i in 0..25 {
+            std::fs::write(&pdf, format!("%PDF-1.7 v{i}")).unwrap();
+            doc.schedule_reload();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wait_until(|| sink.last(name::PDF_CHANGED).is_some()));
+        let reloads = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ev, _)| ev == name::PDF_CHANGED)
+            .count();
+        assert!(reloads <= 2, "expected coalesced reloads, got {reloads}");
+        doc.close();
+        assert!(doc.reload.0.lock().unwrap().stopped);
     }
 }

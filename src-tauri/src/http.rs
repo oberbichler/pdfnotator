@@ -4,11 +4,10 @@
 //! against DNS-rebinding attacks from web pages.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Query, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -33,14 +32,13 @@ pub fn router(session: Arc<Session>) -> Router {
         )
         .route("/api/status", get(status))
         .route("/api/open", post(open))
-        .route("/api/feedback", get(feedback))
         .layer(middleware::from_fn(guard))
         .with_state(session)
 }
 
-/// Reject requests whose `Host` or `Origin` is not loopback.
+/// Reject requests whose `Host` or `Origin` is not loopback, or cross-site browser requests.
 async fn guard(req: Request, next: Next) -> Response {
-    if !host_ok(req.headers()) || !origin_ok(req.headers()) {
+    if !host_ok(req.headers()) || !origin_ok(req.headers()) || cross_site(req.headers()) {
         return (StatusCode::FORBIDDEN, "forbidden: only local clients are allowed").into_response();
     }
     next.run(req).await
@@ -62,6 +60,15 @@ fn host_ok(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .is_none_or(is_loopback_host)
+}
+
+/// Browsers mark requests a web page makes to us (`<img src=…>`, fetch, forms)
+/// as `cross-site`/`same-site`; such requests carry no `Origin` when simple.
+fn cross_site(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "cross-site" || v == "same-site")
 }
 
 fn origin_ok(headers: &HeaderMap) -> bool {
@@ -180,27 +187,6 @@ async fn open(State(session): State<AppState>, Json(req): Json<OpenRequest>) -> 
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct FeedbackQuery {
-    wait: Option<u64>,
-    /// Document path; optional when only one document is open.
-    path: Option<String>,
-}
-
-async fn feedback(State(session): State<AppState>, Query(q): Query<FeedbackQuery>) -> Response {
-    let doc = match session.resolve(q.path.as_deref()) {
-        Ok(doc) => doc,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    };
-    let wait = Duration::from_secs(q.wait.unwrap_or(0).min(3600));
-    Json(
-        doc.wait_for_feedback(wait, &tokio::sync::Notify::new())
-            .await
-            .unwrap_or_default(),
-    )
-    .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +246,14 @@ mod tests {
         req.headers_mut()
             .insert(header::ORIGIN, HeaderValue::from_static("http://localhost:1420"));
         assert_eq!(send(&app, req).await.0, StatusCode::OK);
+
+        let mut req = axum::http::Request::get("/api/status")
+            .header(header::HOST, "127.0.0.1:4747")
+            .body(Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(send(&app, req).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -315,15 +309,14 @@ mod tests {
         assert_eq!(body["port"], 4747);
         assert!(body["documents"][0]["path"].as_str().unwrap().ends_with("r.pdf"));
 
-        session.documents()[0].submit(vec![crate::feedback::item("c9")]);
-        let (_, _, body) = send(
+        let (st, _, _) = send(
             &app,
-            axum::http::Request::get("/api/feedback?wait=1")
+            axum::http::Request::get("/api/feedback")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(body[0]["id"], "c9");
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         let req = axum::http::Request::post("/api/open")
             .header(header::CONTENT_TYPE, "application/json")

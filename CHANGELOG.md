@@ -6,6 +6,54 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-05
+
+### Added
+
+- Tab right-click context menu: copy path (`⌥⌘C` / `Alt+Ctrl+C`), copy file name, copy agent prompt, reveal in
+  Finder / File Explorer / file manager, open in default app, and close other / right / all tabs (translated into
+  all 24 EU languages).
+- Native Tauri clipboard plugin (`tauri-plugin-clipboard-manager`) on desktop for reliable clipboard writes without
+  WebKit permission prompts, plus multi-file selection in the Open dialog.
+- Clickable comment pins on PDF pages (opens the sidebar and scrolls the card into view).
+- Collapsible and copyable Typst compile-error banner, loading pill while opening/compiling `.typ` files,
+  drag-and-drop overlay when a document is already open, and click-to-dismiss toasts.
+- Rust agent-integration benchmarks (`bench.rs`), `proptest` fuzzing for Unicode shortening/sanitization, and CI
+  checks for `cargo doc -D warnings` and `cargo audit`.
+
+### Changed
+
+- Closing the window or quitting manually (`⌘Q`) now ends the review (`closed_marker`), so waiting agents stop
+  instead of immediately relaunching PDFnotator; signal/update exits still let agents resume and reconnect.
+- Removed the unauthenticated loopback `GET /api/feedback` endpoint (feedback is served exclusively via `POST /mcp`),
+  added a `Sec-Fetch-Site` cross-site guard, moved agent screenshots into a private `0700` per-run directory, and
+  percent-decoded `file://` URLs.
+
+### Performance
+
+- Stdio MCP bridge: direct HTTP/1.1 keep-alive fast path (zero per-call TCP probe accepts), 3-tier HTTP timeouts,
+  cross-process `launch.lock`, `Condvar`-backed progress keep-alive, and JSON-RPC batch support.
+- Backend: immediate feedback delivery when comments are already queued (skipping the 300 ms batch grace),
+  single-worker `Condvar` file-watcher debouncer, smart `settle_compile` and `Condvar`-driven first Typst compile,
+  `spawn_blocking` for PNG I/O with disk cache reuse on `get_comments`, and async `read_pdf`.
+- Frontend: LRU off-screen canvas/textLayer eviction and 16 MP canvas pixel cap (preventing Retina/iPad WebKit OOM),
+  rAF-throttled scroll/resize/zoom with horizontal scroll preservation, parallel page fetching with bounded render
+  concurrency, signature-gated DOM updates using `preview` thumbnails in sidebar cards, incremental SVG drawing in
+  the sketch tool, fast-path `textInRect`, and cached folded text + binary search + lightweight stepping in search.
+
+### Fixed
+
+- MCP Tasks reliability: 30 s abandonment detection for crashed clients, 1 m requeue of unfetched comments without
+  double delivery, immediate background sleeper wake-up, and EOF cancellation cleanup in the stdio bridge.
+- `FeedbackQueue` timeout/supersede race, graceful HTTP server drain on exit, concurrent `Session::open` race, early
+  cancellation race, bounded agent cache, and Typst startup crash fast-fail.
+- Tablet remote mode: raised `/remote/feedback` body limit to 64 MiB (fixes HTTP 413 on pen sketches), immediate SSE
+  teardown on `remote_stop`, and automatic PDF reload + connection toasts on SSE reconnect.
+- Frontend races & usability: `loadGen` and ref-counted `PDFDocumentProxy` cleanup, composer stale-image guard,
+  repositioning on preview load, outside-click dismiss in replace mode, `⌘Enter` double-trigger prevention, sticky
+  text-selection fix, stack-safe `shapeBounds`, Escape layering, `inert` collapsed sidebars, touch-visible card/tab
+  actions, and corrected `⌫` delete shortcut hint.
+
 ## [0.8.3] - 2026-11-23
 
 ### Fixed

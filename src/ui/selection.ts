@@ -101,6 +101,13 @@ export function initSelection(v: Viewer): void {
     }
   });
 
+  const stopSelecting = () => {
+    if (!selecting) return;
+    selecting = false;
+    for (const el of document.querySelectorAll(".textLayer.selecting")) el.classList.remove("selecting");
+    viewer.flushTextSwap();
+  };
+
   document.addEventListener("mouseup", () => {
     if (!selecting) return;
     selecting = false;
@@ -112,6 +119,9 @@ export function initSelection(v: Viewer): void {
       if (state.tool === "text") selectionAction("comment"); // the select tool only marks
     }, 0);
   });
+
+  window.addEventListener("blur", stopSelecting);
+  document.addEventListener("contextmenu", stopSelecting);
 
   document.addEventListener("selectionchange", () => {
     if (!selecting && !pdfSelection()) viewer.flushTextSwap();

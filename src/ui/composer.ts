@@ -40,6 +40,7 @@ let quote = "";
 let onClose: ((sent: boolean) => void) | null = null;
 /** Called after the composer closed, so pending text-layer swaps can run. */
 let afterClose: () => void = () => {};
+let prevFocus: HTMLElement | null = null;
 
 const modeButtons = () => [...root.querySelectorAll<HTMLButtonElement>("#cmp-modes button")];
 
@@ -54,6 +55,9 @@ export function isComposerOpen(): boolean {
 }
 
 export function openComposer(anchor: DOMRect, newDraft: CommentDraft, opts: ComposerOptions): void {
+  if (!isComposerOpen()) {
+    prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   closeComposer();
   draft = newDraft;
   quote = opts.quote ?? "";
@@ -73,12 +77,19 @@ export function openComposer(anchor: DOMRect, newDraft: CommentDraft, opts: Comp
     context.append(placeholder);
     opts.image
       .then(({ preview: b64 }) => {
+        if (draft !== newDraft) return;
         const img = h("img");
         img.alt = "";
         img.src = `data:image/png;base64,${b64}`;
+        img.addEventListener("load", () => {
+          if (draft === newDraft && isComposerOpen()) position(anchor);
+        });
         placeholder.replaceWith(img);
+        if (isComposerOpen()) position(anchor);
       })
-      .catch(() => placeholder.remove());
+      .catch(() => {
+        if (draft === newDraft) placeholder.remove();
+      });
   } else if (quote) {
     context.append(h("blockquote", undefined, quote));
   }
@@ -98,7 +109,7 @@ function position(anchor: DOMRect): void {
   const ht = root.offsetHeight;
   let top = anchor.bottom + 8;
   if (top + ht > window.innerHeight - 8) top = Math.max(52, anchor.top - ht - 8);
-  root.style.left = `${clamp(anchor.left, 8, window.innerWidth - w - 8)}px`;
+  root.style.left = `${clamp(anchor.left, 8, Math.max(8, window.innerWidth - w - 8))}px`;
   root.style.top = `${top}px`;
 }
 
@@ -109,6 +120,8 @@ export function closeComposer(sent = false): void {
   onClose = null;
   draft = null;
   afterClose();
+  if (prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
+  prevFocus = null;
 }
 
 function setMode(next: ComposerMode): void {
@@ -116,7 +129,11 @@ function setMode(next: ComposerMode): void {
   mode = next;
   root.classList.remove(...MODES.map((m) => `mode-${m}`));
   root.classList.add(`mode-${next}`);
-  for (const b of modeButtons()) b.classList.toggle("active", b.dataset.mode === next);
+  for (const b of modeButtons()) {
+    const active = b.dataset.mode === next;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-checked", String(active));
+  }
   if (next === "replace") {
     if (prev !== "replace" || !input.value.trim()) input.value = quote;
   } else if (prev === "replace" && input.value === quote) {
@@ -174,18 +191,20 @@ export function initComposer(options: { afterClose: () => void }): void {
     if (e.isComposing) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      e.stopPropagation();
       submit();
     } else if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       closeComposer();
     } else if (e.key === "Tab") {
       e.preventDefault();
       cycleMode(e.shiftKey ? -1 : 1);
     }
   });
-  // clicking outside closes an empty composer; typed text is never discarded silently
+  // clicking outside closes a composer without unsaved edits; typed text is never discarded silently
   document.addEventListener("mousedown", (e) => {
-    if (isComposerOpen() && !root.contains(e.target as Node) && !input.value.trim()) closeComposer();
+    if (isComposerOpen() && !root.contains(e.target as Node) && !hasUnsavedText()) closeComposer();
   });
   subscribe(() => isComposerOpen() && updateLabels());
   onLocaleChange(() => isComposerOpen() && updateLabels());

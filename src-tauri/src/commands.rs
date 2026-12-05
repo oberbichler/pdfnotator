@@ -34,11 +34,68 @@ pub fn close_document(session: SessionState<'_>, doc: DocId) {
     session.close(doc);
 }
 
+/// What the tab menu does with a document's file.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reveal {
+    /// Show it in Finder / Explorer / the file manager.
+    Folder,
+    /// Open it with the system's default app.
+    App,
+}
+
+/// Show a tab's file in the file manager, or open it with its default app.
+#[tauri::command]
+pub fn reveal_document(session: SessionState<'_>, doc: DocId, how: Reveal) -> Result<(), String> {
+    let doc = self::doc(&session, doc)?;
+    let path = doc
+        .source()
+        .or_else(|| doc.pdf())
+        .ok_or_else(|| "the document has no file".to_owned())?;
+    reveal_command(&path, how)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))
+}
+
+/// The platform's command for [`reveal_document`].
+fn reveal_command(path: &std::path::Path, how: Reveal) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = std::process::Command::new("open");
+        if matches!(how, Reveal::Folder) {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
+    }
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("explorer");
+        match how {
+            Reveal::Folder => c.arg(format!("/select,{}", path.display())),
+            Reveal::App => c.arg(path),
+        };
+        c
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let mut c = std::process::Command::new("xdg-open");
+        match how {
+            Reveal::Folder => c.arg(path.parent().unwrap_or(path)),
+            Reveal::App => c.arg(path),
+        };
+        c
+    }
+}
+
 /// Raw bytes of a document's PDF (sent as binary IPC payload).
 #[tauri::command]
-pub fn read_pdf(session: SessionState<'_>, doc: DocId) -> Result<tauri::ipc::Response, String> {
+pub async fn read_pdf(session: SessionState<'_>, doc: DocId) -> Result<tauri::ipc::Response, String> {
     let path = self::doc(&session, doc)?.pdf().ok_or("document has no PDF yet")?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

@@ -76,11 +76,18 @@ export function isAccidental(shape: Shape, page: PageSize, minPt = 3): boolean {
 }
 
 export function shapeBounds(shape: Shape): NRect {
-  const xs = shape.points.map((p) => p[0]);
-  const ys = shape.points.map((p) => p[1]);
-  const x = Math.min(...xs);
-  const y = Math.min(...ys);
-  return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
+  if (!shape.points.length) return [0, 0, 0, 0];
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const [x, y] of shape.points) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX - minX, maxY - minY];
 }
 
 /**
@@ -88,15 +95,17 @@ export function shapeBounds(shape: Shape): NRect {
  * as measured with {@link TEXT_FONT}.
  */
 export function textShape(p: Point, label: string, widthPt: number, page: PageSize): Shape {
-  const h = (TEXT_PT * TEXT_LINE) / page.h;
+  const pw = page.w || 1;
+  const ph = page.h || 1;
+  const h = (TEXT_PT * TEXT_LINE) / ph;
   const x = clamp(p[0], 0, 1);
-  const y = clamp(p[1] - h / 2, 0, 1 - h);
+  const y = clamp(p[1] - h / 2, 0, Math.max(0, 1 - h));
   return {
     type: "text",
     label,
     points: [
       [x, y],
-      [Math.min(1, x + widthPt / page.w), y + h],
+      [Math.min(1, x + widthPt / pw), y + h],
     ],
   };
 }
@@ -109,20 +118,29 @@ export function textOrigin(shape: Shape, page: PageSize): [number, number] {
 
 /** Grow a normalised rect by `pt` on every side, clamped to the page. */
 export function padRect(r: NRect, pt: number, page: PageSize): NRect {
-  const x1 = clamp(r[0] - pt / page.w, 0, 1);
-  const y1 = clamp(r[1] - pt / page.h, 0, 1);
-  const x2 = clamp(r[0] + r[2] + pt / page.w, 0, 1);
-  const y2 = clamp(r[1] + r[3] + pt / page.h, 0, 1);
+  const pw = page.w || 1;
+  const ph = page.h || 1;
+  const x1 = clamp(r[0] - pt / pw, 0, 1);
+  const y1 = clamp(r[1] - pt / ph, 0, 1);
+  const x2 = clamp(r[0] + r[2] + pt / pw, 0, 1);
+  const y2 = clamp(r[1] + r[3] + pt / ph, 0, 1);
   return [x1, y1, x2 - x1, y2 - y1];
 }
 
 /** Region shown in the screenshot: all shapes plus some surrounding page. */
 export function sketchBounds(shapes: readonly Shape[], page: PageSize, padPt = 24): NRect {
-  const boxes = shapes.map(shapeBounds);
-  const x1 = Math.min(...boxes.map((b) => b[0]));
-  const y1 = Math.min(...boxes.map((b) => b[1]));
-  const x2 = Math.max(...boxes.map((b) => b[0] + b[2]));
-  const y2 = Math.max(...boxes.map((b) => b[1] + b[3]));
+  if (!shapes.length) return [0, 0, 0, 0];
+  let x1 = Number.POSITIVE_INFINITY;
+  let y1 = Number.POSITIVE_INFINITY;
+  let x2 = Number.NEGATIVE_INFINITY;
+  let y2 = Number.NEGATIVE_INFINITY;
+  for (const s of shapes) {
+    const b = shapeBounds(s);
+    if (b[0] < x1) x1 = b[0];
+    if (b[1] < y1) y1 = b[1];
+    if (b[0] + b[2] > x2) x2 = b[0] + b[2];
+    if (b[1] + b[3] > y2) y2 = b[1] + b[3];
+  }
   return padRect([x1, y1, x2 - x1, y2 - y1], padPt, page);
 }
 

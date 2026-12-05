@@ -15,6 +15,7 @@ export function attachAreaTool(viewer: Viewer, pv: PageView): void {
 
   const toPage = (e: PointerEvent): [number, number] => {
     const r = pv.el.getBoundingClientRect();
+    if (!r.width || !r.height) return [0, 0];
     return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
   };
 
@@ -89,16 +90,23 @@ export function textInRect(pv: PageView, rect: NRect, wholeWords = false): strin
     const node = span.firstChild;
     if (node?.nodeType !== Node.TEXT_NODE) continue;
     const str = node.textContent ?? "";
-    const hit: boolean[] = [];
-    for (let i = 0; i < str.length; i++) {
-      range.setStart(node, i);
-      range.setEnd(node, i + 1);
-      const c = range.getBoundingClientRect();
-      const cx = c.left + c.width / 2;
-      const cy = c.top + c.height / 2;
-      hit.push(cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2);
+    if (!str.trim()) continue;
+    let inside: string;
+    if (b.left >= x1 && b.right <= x2 && b.top >= y1 && b.bottom <= y2) {
+      // Fast path: span lies entirely inside the rectangle — skip per-character Range reflows.
+      inside = str;
+    } else {
+      const hit: boolean[] = [];
+      for (let i = 0; i < str.length; i++) {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const c = range.getBoundingClientRect();
+        const cx = c.left + c.width / 2;
+        const cy = c.top + c.height / 2;
+        hit.push(cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2);
+      }
+      inside = wholeWords ? touchedWords(str, hit) : [...str].filter((_, i) => hit[i]).join("");
     }
-    const inside = wholeWords ? touchedWords(str, hit) : [...str].filter((_, i) => hit[i]).join("");
     if (!inside.trim()) continue;
     const line = lines.find((l) => Math.abs(l.top - b.top) < b.height * 0.5);
     if (line) line.text += ` ${inside}`;
