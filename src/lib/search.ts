@@ -17,14 +17,29 @@ const MARKS = /\p{M}/gu;
 
 /** Fold text for matching and keep a map back to the original offsets. */
 export function fold(original: string): Folded {
-  let text = "";
+  const chars: string[] = [];
   const map: number[] = [];
   let lastWasSpace = true; // trims leading whitespace
   for (let i = 0; i < original.length; i++) {
+    const code = original.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) {
+      if (!lastWasSpace) {
+        chars.push(" ");
+        map.push(i);
+        lastWasSpace = true;
+      }
+      continue;
+    }
+    if (code < 128) {
+      lastWasSpace = false;
+      chars.push(code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : (original[i] ?? ""));
+      map.push(i);
+      continue;
+    }
     const ch = original[i] ?? "";
     if (/\s/.test(ch)) {
       if (!lastWasSpace) {
-        text += " ";
+        chars.push(" ");
         map.push(i);
         lastWasSpace = true;
       }
@@ -32,21 +47,20 @@ export function fold(original: string): Folded {
     }
     lastWasSpace = false;
     for (const f of ch.normalize("NFD").replace(MARKS, "").toLocaleLowerCase()) {
-      text += f;
+      chars.push(f);
       map.push(i);
     }
   }
-  return { text, map };
+  return { text: chars.join(""), map };
 }
 
 /** Normalise a query like the searched text (and trim it). */
 export const foldQuery = (query: string): string => fold(query).text.trimEnd();
 
-/** All non-overlapping matches of `query` in `text`. */
-export function findAll(text: string, query: string): Match[] {
-  const q = foldQuery(query);
+/** Find all non-overlapping matches of a pre-folded query `q` in a pre-folded haystack. */
+export function findInFolded(folded: Folded, original: string, q: string): Match[] {
   if (!q) return [];
-  const { text: hay, map } = fold(text);
+  const { text: hay, map } = folded;
   const out: Match[] = [];
   let from = 0;
   for (;;) {
@@ -55,11 +69,18 @@ export function findAll(text: string, query: string): Match[] {
     const start = map[at] ?? 0;
     let end = (map[at + q.length - 1] ?? start) + 1;
     // include combining marks that belong to the last matched letter
-    while (end < text.length && /\p{M}/u.test(text[end] ?? "")) end++;
+    while (end < original.length && /\p{M}/u.test(original[end] ?? "")) end++;
     out.push([start, end]);
     from = at + q.length;
   }
   return out;
+}
+
+/** All non-overlapping matches of `query` in `text`. */
+export function findAll(text: string, query: string): Match[] {
+  const q = foldQuery(query);
+  if (!q) return [];
+  return findInFolded(fold(text), text, q);
 }
 
 /** A match located in a multi-page document. */
@@ -70,9 +91,35 @@ export interface PageMatch {
   match: Match;
 }
 
+/** Search pre-folded pages; results are ordered by page, then position. */
+export function searchFoldedPages(
+  originals: readonly string[],
+  folded: readonly Folded[],
+  query: string,
+): PageMatch[] {
+  const q = foldQuery(query);
+  if (!q) return [];
+  const out: PageMatch[] = [];
+  for (let page = 0; page < folded.length; page++) {
+    const f = folded[page];
+    const orig = originals[page] ?? "";
+    if (!f) continue;
+    const matches = findInFolded(f, orig, q);
+    for (let index = 0; index < matches.length; index++) {
+      const match = matches[index];
+      if (match) out.push({ page, index, match });
+    }
+  }
+  return out;
+}
+
 /** Search every page; results are ordered by page, then position. */
 export function searchPages(pages: readonly string[], query: string): PageMatch[] {
-  return pages.flatMap((text, page) => findAll(text, query).map((match, index) => ({ page, index, match })));
+  const q = foldQuery(query);
+  if (!q) return [];
+  return pages.flatMap((text, page) =>
+    findInFolded(fold(text), text, q).map((match, index) => ({ page, index, match })),
+  );
 }
 
 /**

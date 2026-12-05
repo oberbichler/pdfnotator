@@ -19,10 +19,10 @@
       <button id="agent-chip" class="chip" aria-haspopup="menu" aria-expanded="false">
         <span class="chip-icon"></span><span class="chip-label"></span>
       </button>
-      <button id="btn-language" class="icon-btn" data-i18n-title="language.title" data-i18n-aria-label="language.title" aria-haspopup="menu">
+      <button id="btn-language" class="icon-btn" data-i18n-title="language.title" data-i18n-aria-label="language.title" aria-haspopup="menu" aria-expanded="false">
         <i data-icon="language"></i>
       </button>
-      <button id="btn-sidebar" class="icon-btn" data-i18n-title="sidebar.toggle" data-i18n-aria-label="sidebar.toggle" data-shortcut="Mod+\">
+      <button id="btn-sidebar" class="icon-btn" data-i18n-title="sidebar.toggle" data-i18n-aria-label="sidebar.toggle" data-shortcut="Mod+\" aria-pressed="true" aria-expanded="true">
         <i data-icon="panel"></i>
       </button>
     </header>
@@ -31,8 +31,8 @@
       <aside id="navigator">
         <div class="side-head nav-head">
           <div id="nav-tabs" class="seg modes" role="tablist">
-            <button data-nav-tab="pages"><i data-icon="pages" data-size="14"></i><span data-i18n="nav.pages"></span></button>
-            <button data-nav-tab="outline"><i data-icon="outline" data-size="14"></i><span data-i18n="nav.outline"></span></button>
+            <button data-nav-tab="pages" role="tab" aria-selected="true"><i data-icon="pages" data-size="14"></i><span data-i18n="nav.pages"></span></button>
+            <button data-nav-tab="outline" role="tab" aria-selected="false"><i data-icon="outline" data-size="14"></i><span data-i18n="nav.outline"></span></button>
           </div>
         </div>
         <div id="thumbs" class="nav-body"></div>
@@ -95,8 +95,22 @@
         <div id="compile-error" class="hidden" role="alert">
           <div class="ce-head">
             <i data-icon="alert"></i><b data-i18n="compile.title"></b><span class="muted" data-i18n="compile.hint"></span>
+            <span class="spacer"></span>
+            <button id="ce-copy" class="icon-btn sm" type="button" data-i18n-title="compile.copy" data-i18n-aria-label="compile.copy"><i data-icon="copy" data-size="13"></i></button>
+            <button id="ce-toggle" class="icon-btn sm" type="button" data-i18n-title="compile.collapse" data-i18n-aria-label="compile.collapse" aria-expanded="true"><i data-icon="up" data-size="14"></i></button>
           </div>
           <pre id="compile-error-text"></pre>
+        </div>
+
+        <div id="loading-pill" class="glass hidden" role="status" aria-live="polite">
+          <i data-icon="spinner" data-size="14"></i><span id="loading-pill-text"></span>
+        </div>
+
+        <div id="drop-overlay" aria-hidden="true">
+          <div class="drop-card glass">
+            <i data-icon="drop" data-size="24"></i>
+            <span data-i18n="drop.hint"></span>
+          </div>
         </div>
 
         <div id="toasts" aria-live="polite"></div>
@@ -115,7 +129,7 @@
             <div class="hint-row"><i data-icon="text"></i><span data-i18n="hint.text"></span><kbd>T</kbd></div>
             <div class="hint-row"><i data-icon="area"></i><span data-i18n="hint.area"></span><kbd>R</kbd></div>
             <div class="hint-row"><i data-icon="draw"></i><span data-i18n="hint.draw"></span><kbd>D</kbd></div>
-            <div class="hint-row"><i data-icon="trash"></i><span data-i18n="hint.delete"></span><kbd>⇥</kbd></div>
+            <div class="hint-row"><i data-icon="trash"></i><span data-i18n="hint.delete"></span><kbd>⌫</kbd></div>
             <p data-i18n="hint.body"></p>
           </div>
         </div>
@@ -143,9 +157,9 @@
     <div id="composer" class="floating hidden" role="dialog">
       <div class="cmp-head">
         <div id="cmp-modes" class="seg modes" role="radiogroup">
-          <button data-mode="comment"><i data-icon="comment" data-size="14"></i><span data-i18n="action.comment"></span></button>
-          <button data-mode="replace"><i data-icon="replace" data-size="14"></i><span data-i18n="action.replace"></span></button>
-          <button data-mode="delete"><i data-icon="trash" data-size="14"></i><span data-i18n="action.delete"></span></button>
+          <button data-mode="comment" role="radio" aria-checked="true"><i data-icon="comment" data-size="14"></i><span data-i18n="action.comment"></span></button>
+          <button data-mode="replace" role="radio" aria-checked="false"><i data-icon="replace" data-size="14"></i><span data-i18n="action.replace"></span></button>
+          <button data-mode="delete" role="radio" aria-checked="false"><i data-icon="trash" data-size="14"></i><span data-i18n="action.delete"></span></button>
         </div>
         <span class="spacer"></span>
         <span id="cmp-kind" class="tag"></span>

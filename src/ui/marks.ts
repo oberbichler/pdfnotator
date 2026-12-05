@@ -1,14 +1,19 @@
 /**
  * Comment marks drawn on top of the PDF pages. Resolved comments are hidden
- * unless selected in the sidebar.
+ * unless selected in the sidebar. Clicking a pin focuses the comment in the sidebar.
  */
 import { displayNumber } from "../lib/comments";
 import type { NRect } from "../lib/geometry";
 import { shapeBounds } from "../lib/sketch";
-import { activeDoc, type State, subscribe } from "../store";
+import { activeDoc, type State, selectComment, subscribe } from "../store";
 import type { Viewer } from "../viewer";
 import { h } from "./dom";
+import { toggleSidebar } from "./sidebar";
 import { sketchSvg } from "./sketch-tool";
+import { scrollCardIntoView } from "./thread";
+
+let lastSig = "";
+const flashTimers = new Map<string, number>();
 
 export function placeRect(el: HTMLElement, r: NRect): void {
   el.style.left = `${r[0] * 100}%`;
@@ -17,7 +22,35 @@ export function placeRect(el: HTMLElement, r: NRect): void {
   el.style.height = `${r[3] * 100}%`;
 }
 
-export function renderMarks(viewer: Viewer, s: State): void {
+function makePin(id: string): HTMLButtonElement {
+  const pin = h("button", "pin", displayNumber(id));
+  pin.type = "button";
+  pin.addEventListener("pointerdown", (e) => e.stopPropagation());
+  pin.addEventListener("mousedown", (e) => e.stopPropagation());
+  pin.addEventListener("click", (e) => {
+    e.stopPropagation();
+    selectComment(id);
+    toggleSidebar(true);
+    requestAnimationFrame(() => scrollCardIntoView(id));
+    flashMarks(id);
+  });
+  return pin;
+}
+
+function marksSignature(viewer: Viewer, s: State): string {
+  const doc = activeDoc(s);
+  if (!doc) return `none|${viewer.version}`;
+  const visible = doc.comments
+    .filter((c) => c.status !== "resolved" || c.id === doc.selectedId)
+    .map((c) => `${c.id}:${c.status}:${c.page}:${c.sketch?.length ?? 0}`)
+    .join(",");
+  return `${doc.id}|${viewer.version}|${viewer.pages.length}|${doc.selectedId ?? ""}|${visible}`;
+}
+
+export function renderMarks(viewer: Viewer, s: State, force = false): void {
+  const sig = marksSignature(viewer, s);
+  if (!force && sig === lastSig) return;
+  lastSig = sig;
   for (const pv of viewer.pages) {
     for (const m of pv.overlay.querySelectorAll(".mark")) m.remove();
   }
@@ -36,7 +69,7 @@ export function renderMarks(viewer: Viewer, s: State): void {
       const box = h("div", `mark sketch ${c.status}`);
       box.dataset.id = c.id;
       placeRect(box, [px, py, 0, 0]);
-      box.append(h("span", "pin", displayNumber(c.id)));
+      box.append(makePin(c.id));
       pv.overlay.append(strokes, box);
       continue;
     }
@@ -46,7 +79,7 @@ export function renderMarks(viewer: Viewer, s: State): void {
       mark.classList.toggle("selected", c.id === doc?.selectedId);
       mark.dataset.id = c.id;
       placeRect(mark, r);
-      if (i === 0) mark.append(h("span", "pin", displayNumber(c.id)));
+      if (i === 0) mark.append(makePin(c.id));
       pv.overlay.append(mark);
     });
   }
@@ -60,8 +93,16 @@ export function focusMarks(id: string, on: boolean): void {
 }
 
 export function flashMarks(id: string): void {
+  const prev = flashTimers.get(id);
+  if (prev !== undefined) clearTimeout(prev);
   focusMarks(id, true);
-  setTimeout(() => focusMarks(id, false), 900);
+  flashTimers.set(
+    id,
+    window.setTimeout(() => {
+      flashTimers.delete(id);
+      focusMarks(id, false);
+    }, 900),
+  );
 }
 
 export function initMarks(viewer: Viewer): void {

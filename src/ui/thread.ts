@@ -30,6 +30,7 @@ let empty: HTMLElement;
 let viewer: Viewer;
 let renderedCount = 0;
 let renderedDoc: number | undefined;
+let lastSig = "";
 
 function card(c: Comment, doc: DocState): HTMLElement {
   const el = h("article", `card ${c.status}`);
@@ -73,10 +74,12 @@ function card(c: Comment, doc: DocState): HTMLElement {
   el.append(head);
 
   if (c.kind === "area") {
-    if (c.image) {
+    const thumb = c.preview ?? c.image;
+    if (thumb) {
       const img = h("img");
       img.alt = c.areaText ?? "";
-      img.src = `data:image/png;base64,${c.image}`;
+      img.decoding = "async";
+      img.src = `data:image/png;base64,${thumb}`;
       el.append(img);
     } else {
       el.append(h("div", "shimmer"));
@@ -92,7 +95,25 @@ function card(c: Comment, doc: DocState): HTMLElement {
     text.addEventListener("focus", () => {
       if (!c.comment) text.textContent = "";
     });
-    text.addEventListener("blur", () => update(() => (c.comment = text.textContent?.trim() ?? "")));
+    text.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        text.textContent = c.comment || t("card.noComment");
+        text.blur();
+      } else if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        text.blur();
+      }
+    });
+    text.addEventListener("blur", () => {
+      const next = text.textContent?.trim() ?? "";
+      const val = next === t("card.noComment") && !c.comment ? "" : next;
+      if (val !== c.comment) update(() => (c.comment = val));
+      else if (!c.comment) text.textContent = t("card.noComment");
+    });
   }
   el.append(text);
 
@@ -139,10 +160,23 @@ function agentReply(message: string, resolved: string[], createdAt: number): HTM
   return row;
 }
 
-export function renderThread(s: State): void {
+function threadSignature(s: State): string {
+  const doc = activeDoc(s);
+  if (!doc) return `none|${s.hideResolved}`;
+  const cs = doc.comments
+    .map((c) => `${c.id}:${c.status}:${c.comment}:${c.preview ? 1 : c.image ? 2 : 0}`)
+    .join(",");
+  const ms = doc.agentMessages.map((m) => `${m.createdAt}:${m.resolved.length}`).join(",");
+  return `${doc.id}|${s.hideResolved}|${doc.selectedId ?? ""}|${cs}|${ms}`;
+}
+
+export function renderThread(s: State, force = false): void {
   // don't rebuild while a draft card is being edited
   if (list.contains(document.activeElement) && document.activeElement?.matches("[contenteditable=true]"))
     return;
+  const sig = threadSignature(s);
+  if (!force && sig === lastSig) return;
+  lastSig = sig;
   const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
   for (const n of list.querySelectorAll(".card, .agent-msg")) n.remove();
 
@@ -171,10 +205,16 @@ export function renderThread(s: State): void {
   byId("count").textContent = open ? String(open) : "";
 }
 
+/** Scroll the card for comment `id` into view in the sidebar. */
+export function scrollCardIntoView(id: string): void {
+  const el = list?.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
+  el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
 export function initThread(v: Viewer): void {
   viewer = v;
   list = byId("thread");
   empty = byId("thread-empty");
-  subscribe(renderThread);
-  onLocaleChange(() => renderThread(state));
+  subscribe((s) => renderThread(s));
+  onLocaleChange(() => renderThread(state, true));
 }

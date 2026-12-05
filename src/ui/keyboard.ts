@@ -5,6 +5,7 @@ import type { Viewer } from "../viewer";
 import { closeComposer, isComposerOpen } from "./composer";
 import { setTool, zoomIn, zoomOut } from "./dock";
 import { isEditing } from "./dom";
+import { isMenuOpen } from "./menu";
 import { toggleNavigator } from "./navigator";
 import { closeSearch, isSearchOpen, openSearch, step } from "./search";
 import { pdfSelection, selectionAction } from "./selection";
@@ -19,11 +20,15 @@ import {
   redoShape,
   undoShape,
 } from "./sketch-tool";
-import { cycleTab, selectTab } from "./tabs";
+import { copyDocumentPath, cycleTab, selectTab } from "./tabs";
 
 /** Shortcuts with ⌘ (macOS) / Ctrl, matched on `KeyboardEvent.code` where layouts differ. */
 function modifierShortcut(e: KeyboardEvent, viewer: Viewer, openFile: () => void): (() => void) | undefined {
-  if (e.altKey) return e.code === "KeyS" ? () => toggleNavigator() : undefined;
+  if (e.altKey) {
+    if (e.code === "KeyS") return () => toggleNavigator();
+    if (e.code === "KeyC") return () => void copyDocumentPath();
+    return undefined;
+  }
   if (/^Digit[1-9]$/.test(e.code)) {
     const n = Number(e.code.slice(5));
     return () => selectTab(n === 9 ? -1 : n - 1); // ⌘9 = last tab, like browsers
@@ -82,6 +87,11 @@ function drawKey(e: KeyboardEvent): boolean {
 
 export function initKeyboard(viewer: Viewer, openFile: () => void): void {
   document.addEventListener("keydown", (e) => {
+    // WebKit interprets Backspace inside <select> as browser Back navigation
+    if (e.key === "Backspace" && e.target instanceof HTMLSelectElement) {
+      e.preventDefault();
+      return;
+    }
     // Ctrl+Tab / Ctrl+Shift+Tab switch tabs on every platform
     if (e.ctrlKey && e.key === "Tab") {
       e.preventDefault();
@@ -96,7 +106,7 @@ export function initKeyboard(viewer: Viewer, openFile: () => void): void {
       }
       return;
     }
-    if (isEditing(e.target) || e.altKey) return;
+    if (isEditing(e.target) || e.altKey || isMenuOpen()) return;
 
     const key = e.key.toLowerCase();
     if (state.tool === "draw" && drawKey(e)) {

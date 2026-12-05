@@ -62,17 +62,39 @@ function renderMenu(menu: HTMLElement): void {
 export function initLanguagePicker(): void {
   const button = byId("btn-language");
   const menu = byId("language-menu");
+  const close = (restoreFocus = false) => {
+    if (menu.classList.contains("hidden")) return;
+    menu.classList.add("hidden");
+    button.setAttribute("aria-expanded", "false");
+    if (restoreFocus) button.focus({ preventScroll: true });
+  };
   button.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (!menu.classList.contains("hidden")) return menu.classList.add("hidden");
+    if (!menu.classList.contains("hidden")) return close(true);
     renderMenu(menu);
     menu.classList.remove("hidden");
+    button.setAttribute("aria-expanded", "true");
     const r = button.getBoundingClientRect();
     menu.style.top = `${r.bottom + 6}px`;
     menu.style.left = `${Math.max(8, Math.min(r.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.querySelector<HTMLButtonElement>(".lang.active, .lang")?.focus({ preventScroll: true });
   });
   document.addEventListener("mousedown", (e) => {
-    if (!menu.contains(e.target as Node) && !button.contains(e.target as Node)) menu.classList.add("hidden");
+    if (!menu.contains(e.target as Node) && !button.contains(e.target as Node)) close();
   });
-  document.addEventListener("keydown", (e) => e.key === "Escape" && menu.classList.add("hidden"));
+  document.addEventListener("keydown", (e) => {
+    if (menu.classList.contains("hidden")) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const items = [...menu.querySelectorAll<HTMLButtonElement>("button.lang")];
+      if (!items.length) return;
+      e.preventDefault();
+      const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = (cur + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      items[next]?.focus();
+    }
+  });
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextAround, findAll, fold, searchPages } from "./search";
+import { contextAround, findAll, fold, searchFoldedPages, searchPages } from "./search";
 
 const slice = (text: string, [s, e]: readonly [number, number]) => text.slice(s, e);
 
@@ -50,5 +50,12 @@ describe("search", () => {
     expect(contextAround(text, at, 5, 10)).toBe("…gamma delta epsilon…");
     expect(contextAround(text, at, 5, 500)).toBe(text);
     expect(contextAround("a  \n b", 0, 1)).toBe("a b");
+  });
+
+  it("searches pre-folded pages identically to searchPages", () => {
+    const pages = ["Résumé\n  Alpha beta", "ALPHA  résumé alpha"];
+    const folded = pages.map(fold);
+    expect(searchFoldedPages(pages, folded, "resume")).toEqual(searchPages(pages, "resume"));
+    expect(searchFoldedPages(pages, folded, "alpha")).toEqual(searchPages(pages, "alpha"));
   });
 });

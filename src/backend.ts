@@ -73,11 +73,14 @@ async function http<T>(method: "GET" | "POST", path: string, body?: unknown): Pr
   return undefined as T;
 }
 
+export type RevealHow = "folder" | "app";
+
 /** The desktop-only parts are no-ops (or errors) in the browser. */
 const remoteBackend = {
   appInfo: () => http<AppInfo>("GET", "app-info"),
   openDocument: (_path: string): Promise<number> => Promise.reject(new Error("open files on the computer")),
   closeDocument: (doc: number) => http<void>("POST", `close/${doc}`),
+  revealDocument: (_doc: number, _how: RevealHow): Promise<void> => Promise.reject(new Error("desktop only")),
   readPdf: async (doc: number) => new Uint8Array(await http<ArrayBuffer>("GET", `pdf/${doc}`)),
   getStatus: () => http<ServerStatus>("GET", "status"),
   submitFeedback: (doc: number, items: FeedbackPayload[]) => http<void>("POST", `feedback/${doc}`, items),
@@ -92,6 +95,7 @@ const desktopBackend: typeof remoteBackend = {
   appInfo: () => invoke<AppInfo>("app_info"),
   openDocument: (path: string) => invoke<number>("open_document", { path }),
   closeDocument: (doc: number) => invoke<void>("close_document", { doc }),
+  revealDocument: (doc: number, how: RevealHow) => invoke<void>("reveal_document", { doc, how }),
   readPdf: async (doc: number) => new Uint8Array(await invoke<ArrayBuffer>("read_pdf", { doc })),
   getStatus: () => invoke<ServerStatus>("get_status"),
   submitFeedback: (doc: number, items: FeedbackPayload[]) => invoke<void>("submit_feedback", { doc, items }),
@@ -106,14 +110,42 @@ export const backend = isDesktop ? desktopBackend : remoteBackend;
 
 /** One `EventSource` for all remote listeners; reconnects by itself. */
 let source: EventSource | null = null;
+const connectionListeners = new Set<(connected: boolean) => void>();
+let remoteConnected = true;
+
+function ensureEventSource(): EventSource {
+  if (source) return source;
+  const es = new EventSource("/remote/events");
+  es.addEventListener("open", () => {
+    if (!remoteConnected) {
+      remoteConnected = true;
+      for (const fn of connectionListeners) fn(true);
+    }
+  });
+  es.addEventListener("error", () => {
+    if (remoteConnected) {
+      remoteConnected = false;
+      for (const fn of connectionListeners) fn(false);
+    }
+  });
+  source = es;
+  return es;
+}
+
+/** Observe remote tablet SSE connection state (no-op on desktop). */
+export function onRemoteConnection(handler: (connected: boolean) => void): () => void {
+  if (isDesktop) return () => {};
+  ensureEventSource();
+  connectionListeners.add(handler);
+  return () => connectionListeners.delete(handler);
+}
 
 export function on<E extends keyof BackendEvents>(
   event: E,
   handler: (payload: BackendEvents[E]) => void,
 ): Promise<UnlistenFn> {
   if (isDesktop) return listen<BackendEvents[E]>(event, (e) => handler(e.payload));
-  source ??= new EventSource("/remote/events");
-  const es = source;
+  const es = ensureEventSource();
   const listener = (e: MessageEvent<string>) => handler(JSON.parse(e.data) as BackendEvents[E]);
   es.addEventListener(event, listener);
   return Promise.resolve(() => es.removeEventListener(event, listener));

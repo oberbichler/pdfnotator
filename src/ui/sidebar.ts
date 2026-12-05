@@ -3,13 +3,22 @@ import { sendDrafts } from "../actions";
 import { onLocaleChange, t } from "../i18n";
 import { loadBool, saveBool } from "../lib/storage";
 import { activeDoc, addComment, drafts, nextCommentId, type State, state, subscribe, update } from "../store";
-import { autoGrow, byId } from "./dom";
+import { autoGrow, byId, isMac } from "./dom";
 import { icon } from "./icons";
 
 let input: HTMLTextAreaElement;
+let lastHideResolved: boolean | null = null;
+
+function syncSidebarAttrs(hidden: boolean): void {
+  byId("sidebar").inert = hidden;
+  const btn = byId("btn-sidebar");
+  btn.setAttribute("aria-pressed", String(!hidden));
+  btn.setAttribute("aria-expanded", String(!hidden));
+}
 
 export function toggleSidebar(force?: boolean): void {
   const hidden = document.body.classList.toggle("sidebar-hidden", force === undefined ? undefined : !force);
+  syncSidebarAttrs(hidden);
   saveBool("sidebar", !hidden);
 }
 
@@ -40,7 +49,8 @@ function render(s: State): void {
   const live = byId("live-toggle");
   live.classList.toggle("on", s.live);
   live.setAttribute("aria-pressed", String(s.live));
-  live.title = t(s.live ? "live.on" : "live.off");
+  const liveHint = t(s.live ? "live.on" : "live.off");
+  live.title = isMac ? liveHint : liveHint.replace(/⌘/g, "Ctrl+");
 
   const n = drafts(activeDoc(s)).length;
   byId("draftbar").classList.toggle("hidden", n === 0);
@@ -48,7 +58,10 @@ function render(s: State): void {
   byId<HTMLButtonElement>("btn-send").disabled = !input.value.trim() && n === 0;
 
   const filter = byId("btn-toggle-resolved");
-  filter.replaceChildren(icon(s.hideResolved ? "eyeOff" : "eye", 15));
+  if (lastHideResolved !== s.hideResolved) {
+    lastHideResolved = s.hideResolved;
+    filter.replaceChildren(icon(s.hideResolved ? "eyeOff" : "eye", 15));
+  }
   filter.classList.toggle("active", s.hideResolved);
   const label = t(s.hideResolved ? "resolved.show" : "resolved.hide");
   filter.title = label;
@@ -58,7 +71,9 @@ function render(s: State): void {
 export function initSidebar(): void {
   input = byId<HTMLTextAreaElement>("general-input");
   state.live = loadBool("live", true);
-  if (!loadBool("sidebar", true)) document.body.classList.add("sidebar-hidden");
+  const hidden = !loadBool("sidebar", true);
+  document.body.classList.toggle("sidebar-hidden", hidden);
+  syncSidebarAttrs(hidden);
 
   byId("btn-sidebar").addEventListener("click", () => toggleSidebar());
   byId("live-toggle").addEventListener("click", () =>

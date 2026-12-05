@@ -11,7 +11,7 @@ import "./styles.css";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openDocument } from "./actions";
-import { backend, isDesktop, on } from "./backend";
+import { backend, isDesktop, on, onRemoteConnection, type ServerStatus } from "./backend";
 import { t } from "./i18n";
 import {
   activate,
@@ -38,7 +38,7 @@ import { initResize } from "./ui/resize";
 import { initSearch } from "./ui/search";
 import { initSelection, isSelecting } from "./ui/selection";
 import { initSidebar } from "./ui/sidebar";
-import { attachSketchTool, initSketchTool } from "./ui/sketch-tool";
+import { attachSketchTool, clearSketch, initSketchTool, syncSketchLayout } from "./ui/sketch-tool";
 import { initStatus, setExecutable } from "./ui/status";
 import { initTablet } from "./ui/tablet";
 import { initTabs, pulseActiveTab } from "./ui/tabs";
@@ -61,11 +61,16 @@ initLocale();
 
 // ---------- viewer ----------
 
-/** Document currently shown in the viewer (may lag behind `state.activeId` while loading). */
+/** Document currently requested for the viewer (may lag behind `loadedDocId` while loading). */
 let shownDoc: number | null = null;
+/** Document currently rendered in the viewer (only its viewState is safe to save). */
+let loadedDocId: number | null = null;
+/** Version last loaded into the viewer for `loadedDocId`. */
+let loadedVersion = 0;
 let reportTimer = 0;
 
-const viewer = new Viewer(byId("viewer-scroll"), byId("pages"), {
+const viewerScroll = byId("viewer-scroll");
+const viewer = new Viewer(viewerScroll, byId("pages"), {
   onPageChange(page, count) {
     dock.onPageChange(page, count);
     navigatorPanel.onPageChange(page);
@@ -83,10 +88,28 @@ const viewer = new Viewer(byId("viewer-scroll"), byId("pages"), {
   onDocumentLoaded(isReload) {
     navigatorPanel.onDocumentLoaded(isReload);
     search.onDocumentLoaded();
+    if (isReload) syncSketchLayout();
   },
 });
 // keep the text layer stable while the user selects text, so a reload never kills a selection
 viewer.textSwapBlocked = (layer) => isSelecting() || selectionTouches(layer);
+
+// WKWebView: clicking the PDF stage blurs active form controls outside it so shortcuts work right away
+viewerScroll.addEventListener(
+  "pointerdown",
+  (e) => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active.matches("input, select, textarea") &&
+      !viewerScroll.contains(active) &&
+      !(e.target instanceof Node && active.contains(e.target))
+    ) {
+      active.blur();
+    }
+  },
+  true,
+);
 
 const dock = initDock(viewer);
 const navigatorPanel = initNavigator(viewer);
@@ -110,16 +133,18 @@ const MAX_LOAD_ATTEMPTS = 10;
 let loadGeneration = 0;
 
 /** Load a document's PDF into the viewer. Retries quietly: the compiler may still be writing it. */
-async function loadDocument(id: number, isReload: boolean): Promise<void> {
+async function loadDocument(id: number, isReload: boolean, targetVersion?: number): Promise<void> {
   const generation = ++loadGeneration;
   for (let attempt = 1; attempt <= MAX_LOAD_ATTEMPTS; attempt++) {
     try {
       const data = await backend.readPdf(id);
       if (generation !== loadGeneration || shownDoc !== id) return;
       await viewer.load(data, isReload, isReload ? null : docById(id)?.view);
-      if (generation !== loadGeneration) return;
+      if (generation !== loadGeneration || shownDoc !== id) return;
+      loadedDocId = id;
+      loadedVersion = targetVersion ?? docById(id)?.version ?? loadedVersion;
       document.body.classList.add("has-doc");
-      renderMarks(viewer, state);
+      renderMarks(viewer, state, true);
       if (isReload) pulseActiveTab();
       return;
     } catch (error) {
@@ -137,12 +162,17 @@ async function loadDocument(id: number, isReload: boolean): Promise<void> {
 function showActive(): void {
   const id = state.activeId;
   if (id === shownDoc) return;
-  const previous = shownDoc === null ? undefined : docById(shownDoc);
-  if (previous) previous.view = viewer.viewState();
+  if (loadedDocId !== null && loadedDocId === shownDoc) {
+    const previous = docById(loadedDocId);
+    if (previous) previous.view = viewer.viewState();
+  }
   shownDoc = id;
   closeComposer();
+  clearSketch();
   if (id === null) {
     loadGeneration++;
+    loadedDocId = null;
+    loadedVersion = 0;
     viewer.clear();
     document.body.classList.remove("has-doc");
     return;
@@ -153,42 +183,65 @@ subscribe(showActive);
 
 async function pickFile(): Promise<void> {
   if (!isDesktop) return; // a tablet shows the computer's tabs; files are opened there
-  const path = await openDialog({
-    multiple: false,
+  const picked = await openDialog({
+    multiple: true,
     filters: [{ name: t("dialog.filter"), extensions: ["typ", "pdf"] }],
   });
-  if (typeof path === "string") void openDocument(path);
+  const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+  for (const path of paths) void openDocument(path);
 }
 byId("btn-open").addEventListener("click", () => void pickFile());
 
+/** Merge backend status and reload the active tab if its version advanced while disconnected. */
+function handleStatus(status: ServerStatus): void {
+  applyServerStatus(status);
+  if (shownDoc !== null && loadedDocId === shownDoc) {
+    const serverDoc = status.documents.find((d) => d.id === shownDoc);
+    if (serverDoc && serverDoc.version > loadedVersion) {
+      void loadDocument(shownDoc, true, serverDoc.version);
+    }
+  }
+}
+
 /** Re-read the backend status (e.g. before focusing a tab we don't know yet). */
-const refreshStatus = () => backend.getStatus().then(applyServerStatus);
+const refreshStatus = () =>
+  backend
+    .getStatus()
+    .then(handleStatus)
+    .catch((error) => console.warn("status refresh failed:", error));
 
 // ---------- backend events ----------
 
-void on("status", applyServerStatus);
-void on("focus", ({ doc }) => {
-  if (docById(doc)) activate(doc);
-  else void refreshStatus().then(() => activate(doc));
-});
-void on("pdf-opened", ({ doc }) => {
-  if (doc === shownDoc) void loadDocument(doc, true); // re-opened: refresh in place
-});
-void on("pdf-changed", ({ doc }) => {
-  if (doc === shownDoc) void loadDocument(doc, true);
-});
-void on("doc-closed", ({ doc }) => removeDoc(doc));
-void on("feedback-delivered", ({ doc, ids }) => {
-  markAgentSeen(doc);
-  setStatus(doc, ids, "delivered");
-});
-void on("agent-message", ({ doc, message, resolved }) => {
-  addAgentMessage(doc, message, resolved);
-  const hidden = document.body.classList.contains("sidebar-hidden") || document.hidden;
-  if (message && (hidden || doc !== activeDoc()?.id)) {
-    const name = (docById(doc)?.path ?? "").split(/[\\/]/).pop();
-    toast(doc === activeDoc()?.id || !name ? message : `${name}: ${message}`, "agent");
-  }
+const listenersReady = Promise.all([
+  on("status", handleStatus),
+  on("focus", ({ doc }) => {
+    if (docById(doc)) activate(doc);
+    else void refreshStatus().then(() => activate(doc));
+  }),
+  on("pdf-opened", ({ doc, version }) => {
+    if (doc === shownDoc) void loadDocument(doc, true, version); // re-opened: refresh in place
+  }),
+  on("pdf-changed", ({ doc, version }) => {
+    if (doc === shownDoc) void loadDocument(doc, true, version);
+  }),
+  on("doc-closed", ({ doc }) => removeDoc(doc)),
+  on("feedback-delivered", ({ doc, ids }) => {
+    markAgentSeen(doc);
+    setStatus(doc, ids, "delivered");
+  }),
+  on("agent-message", ({ doc, message, resolved }) => {
+    addAgentMessage(doc, message, resolved);
+    const hidden = document.body.classList.contains("sidebar-hidden") || document.hidden;
+    if (message && (hidden || doc !== activeDoc()?.id)) {
+      const name = (docById(doc)?.path ?? "").split(/[\\/]/).pop();
+      toast(doc === activeDoc()?.id || !name ? message : `${name}: ${message}`, "agent");
+    }
+  }),
+]);
+
+onRemoteConnection((connected) => {
+  toast(t(connected ? "remote.reconnected" : "remote.disconnected"), connected ? "ok" : "error");
+  if (connected) void refreshStatus();
 });
 
 if (isDesktop) {
@@ -203,9 +256,12 @@ if (isDesktop) {
 
 // ---------- startup ----------
 
-void backend.appInfo().then((info) => {
-  setExecutable(info.executable);
-  const mode = info.demo;
-  if (mode) void import("./demo").then((demo) => demo.runDemo(viewer, mode === "animate"));
-});
-void refreshStatus();
+void backend
+  .appInfo()
+  .then((info) => {
+    setExecutable(info.executable);
+    const mode = info.demo;
+    if (mode) void import("./demo").then((demo) => demo.runDemo(viewer, mode === "animate"));
+  })
+  .catch((error) => console.warn("appInfo failed:", error));
+void listenersReady.then(refreshStatus);

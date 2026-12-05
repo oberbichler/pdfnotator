@@ -35,6 +35,7 @@ const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 /// JSON-RPC error codes.
 pub mod code {
     pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const HEADER_MISMATCH: i64 = -32020;
@@ -221,9 +222,30 @@ fn start_task(session: &Arc<Session>, client: Option<&str>, params: &Value) -> V
     let (id, cancel, created) = session.tasks.create(tools::task_duration(&params));
     let (session, client) = (session.clone(), client.map(str::to_owned));
     tokio::spawn(async move {
-        let mut result = tools::call(&session, client.as_deref(), &params, &cancel).await;
+        let work = tools::call_delivering(&session, client.as_deref(), &params, &cancel);
+        tokio::pin!(work);
+        // a client that stopped polling (crashed, restarted) must not keep the
+        // wait, which would take the user's next comments
+        let (mut result, delivery) = loop {
+            tokio::select! {
+                r = &mut work => break r,
+                () = tokio::time::sleep(tasks::ABANDONED / 6) => {
+                    if session.tasks.idle(&id).is_some_and(|idle| idle > tasks::ABANDONED) {
+                        session.tasks.cancel(&id);
+                    }
+                }
+            }
+        };
         result["resultType"] = "complete".into();
-        session.tasks.complete(&id, result);
+        let requeue = delivery.map(|(doc, items)| Box::new(move || doc.requeue(items)) as tasks::Requeue);
+        if let Some(settled) = session.tasks.complete(&id, result, requeue) {
+            tokio::select! {
+                () = settled.notified() => {}
+                () = tokio::time::sleep(tasks::UNFETCHED) => {
+                    session.tasks.release_unfetched(&id);
+                }
+            }
+        }
     });
     created
 }
@@ -239,7 +261,19 @@ fn task_request(session: &Session, req: &Request) -> Value {
             Some(task) => return response(req.id.clone(), Ok(task)),
             None => false,
         },
-        "tasks/cancel" => session.tasks.cancel(id),
+        "tasks/cancel" => match session.tasks.cancel(id) {
+            tasks::Cancel::Cancelled => true,
+            tasks::Cancel::Finished => {
+                return response(
+                    req.id.clone(),
+                    Err((
+                        code::INVALID_PARAMS,
+                        format!("task {id:?} already finished and cannot be cancelled"),
+                    )),
+                );
+            }
+            tasks::Cancel::Unknown => false,
+        },
         // wait_for_feedback never asks for input; nothing to update
         _ => session.tasks.contains(id),
     };
@@ -557,6 +591,112 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(rpc("tasks/get", cancel).await["result"]["status"], "cancelled");
+    }
+
+    /// Regression: comments in a task result the client never fetched were lost.
+    #[tokio::test]
+    async fn comments_of_an_unfetched_task_result_are_not_lost() {
+        let s = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("a.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        s.open(pdf.to_str().unwrap(), None).unwrap();
+        let doc = s.documents()[0].clone();
+        let rpc = |method: &str, params: Value| {
+            let s = s.clone();
+            let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            async move { handle(&s, Some("agent"), &msg).await.unwrap() }
+        };
+        let wait = json!({ "name": "wait_for_feedback", "arguments": {}, "_meta": meta(true) });
+        let id = rpc("tools/call", wait.clone()).await["result"]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        while doc.feedback.listeners() == 0 {
+            tokio::task::yield_now().await;
+        }
+        doc.submit(vec![crate::feedback::item("c1")]);
+        while doc.feedback.listeners() > 0 {
+            tokio::task::yield_now().await;
+        }
+        // the task completed with c1, but the client gives up without fetching it
+        let cancel = rpc("tasks/cancel", json!({ "taskId": id, "_meta": meta(true) })).await;
+        assert_eq!(cancel["error"]["code"], code::INVALID_PARAMS, "{cancel}");
+        let plain = json!({ "name": "wait_for_feedback", "arguments": { "timeout_seconds": 0 } });
+        let next = rpc("tools/call", plain).await;
+        assert!(text_of(&next).contains("[c1]"), "{next}");
+    }
+
+    /// Stress test: concurrent multi-agent task waits, submits, polls and cancels lose no comments.
+    #[tokio::test]
+    async fn concurrent_multi_agent_stress_preserves_all_comments() {
+        let s = Session::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for i in 0..6 {
+            let p = dir.path().join(format!("d{i}.pdf"));
+            std::fs::write(&p, b"%PDF").unwrap();
+            let path = p.canonicalize().unwrap().to_str().unwrap().to_owned();
+            let (doc, _) = s.open(&path, None).unwrap();
+            docs.push((path, doc));
+        }
+        let mut handles = Vec::new();
+        for (idx, (path, doc)) in docs.into_iter().enumerate() {
+            let s = s.clone();
+            handles.push(tokio::spawn(async move {
+                let client = format!("agent-{idx}");
+                let wait = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": "wait_for_feedback", "arguments": { "path": path }, "_meta": meta(true) }
+                });
+                let first = handle(&s, Some(&client), &wait).await.unwrap();
+                let first_id = first["result"]["taskId"].as_str().unwrap().to_owned();
+                while doc.feedback.listeners() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let cancel = json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tasks/cancel",
+                    "params": { "taskId": first_id, "_meta": meta(true) }
+                });
+                let _ = handle(&s, Some(&client), &cancel).await.unwrap();
+                while doc.feedback.listeners() > 0 {
+                    tokio::task::yield_now().await;
+                }
+
+                let second = handle(&s, Some(&client), &wait).await.unwrap();
+                let task_id = second["result"]["taskId"].as_str().unwrap().to_owned();
+                while doc.feedback.listeners() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                doc.submit(vec![
+                    crate::feedback::item(&format!("c{idx}-1")),
+                    crate::feedback::item(&format!("c{idx}-2")),
+                ]);
+                let get = json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tasks/get",
+                    "params": { "taskId": task_id, "_meta": meta(true) }
+                });
+                let done = loop {
+                    let r = handle(&s, Some(&client), &get).await.unwrap();
+                    if r["result"]["status"] != "working" {
+                        break r;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+                assert_eq!(done["result"]["status"], "completed");
+                let text = done["result"]["result"]["content"].to_string();
+                assert!(text.contains(&format!("[c{idx}-1]")), "{text}");
+                assert!(text.contains(&format!("[c{idx}-2]")), "{text}");
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        for doc in s.documents() {
+            assert_eq!(doc.feedback.listeners(), 0);
+            assert_eq!(doc.feedback.len(), 0);
+        }
+        s.shutdown(false);
     }
 
     /// Regression: a stale wait that was never cancelled must not take the comments.

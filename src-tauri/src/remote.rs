@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,8 +22,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::watch;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::document::DocId;
 use crate::feedback::FeedbackItem;
@@ -34,6 +34,8 @@ pub type Assets = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 /// Preferred port (`PDFNOTATOR_REMOTE_PORT`); any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 4748;
+/// Cap remote feedback JSON bodies (sketches carry base64 PNGs that exceed Axum's 2 MiB default).
+const MAX_FEEDBACK_BODY: usize = 64 * 1024 * 1024;
 const COOKIE: &str = "pdfnotator_remote";
 
 /// What the desktop UI shows to pair a tablet.
@@ -48,7 +50,7 @@ pub struct RemoteInfo {
 
 struct Running {
     info: RemoteInfo,
-    stop: tokio::sync::oneshot::Sender<()>,
+    stop: watch::Sender<bool>,
 }
 
 /// The remote server, if running.
@@ -96,11 +98,11 @@ impl Remote {
             url,
         };
 
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let app = router(session, token, assets);
+        let (stop, mut stopped) = watch::channel(false);
+        let app = router(session, token, assets, stop.subscribe());
         tokio::spawn(async move {
-            let shutdown = async {
-                let _ = stopped.await;
+            let shutdown = async move {
+                let _ = stopped.wait_for(|v| *v).await;
             };
             if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
                 eprintln!("pdfnotator: remote server: {e}");
@@ -109,7 +111,7 @@ impl Remote {
         let mut running = self.0.lock().unwrap();
         // a concurrent start won the race: keep that one
         if let Some(r) = running.as_ref() {
-            let _ = stop.send(());
+            let _ = stop.send(true);
             return Ok(r.info.clone());
         }
         *running = Some(Running {
@@ -119,10 +121,10 @@ impl Remote {
         Ok(info)
     }
 
-    /// Stop serving; connected tablets lose access.
+    /// Stop serving; connected tablets lose access immediately.
     pub fn stop(&self) {
         if let Some(r) = self.0.lock().unwrap().take() {
-            let _ = r.stop.send(());
+            let _ = r.stop.send(true);
         }
     }
 }
@@ -141,20 +143,25 @@ struct AppState {
     session: Arc<Session>,
     token: Arc<str>,
     assets: Assets,
+    stop: watch::Receiver<bool>,
 }
 
-pub fn router(session: Arc<Session>, token: Arc<str>, assets: Assets) -> Router {
+pub fn router(session: Arc<Session>, token: Arc<str>, assets: Assets, stop: watch::Receiver<bool>) -> Router {
     let state = AppState {
         session,
         token,
         assets,
+        stop,
     };
     Router::new()
         .route("/remote/app-info", get(app_info))
         .route("/remote/status", get(status))
         .route("/remote/events", get(events))
         .route("/remote/pdf/{doc}", get(pdf))
-        .route("/remote/feedback/{doc}", post(feedback))
+        .route(
+            "/remote/feedback/{doc}",
+            post(feedback).layer(DefaultBodyLimit::max(MAX_FEEDBACK_BODY)),
+        )
         .route("/remote/view/{doc}", post(view))
         .route("/remote/close/{doc}", post(close))
         .fallback(get(asset))
@@ -248,23 +255,47 @@ async fn status(State(st): State<AppState>) -> impl IntoResponse {
     Json(st.session.status())
 }
 
-/// Server-sent events: the current status, then every UI event.
+/// Server-sent events: the current status, then every UI event. Closes immediately on `Remote::stop`.
 async fn events(
     State(st): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let rx = st.session.subscribe();
-    let first = Event::default()
-        .event("status")
-        .json_data(st.session.status())
-        .ok();
+    let mut rx = st.session.subscribe();
+    let mut stop = st.stop.clone();
     let session = st.session.clone();
-    let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok((name, payload)) => Event::default().event(name).json_data(payload).ok(),
-        // fell behind: a fresh status brings the tablet up to date
-        Err(_) => Event::default().event("status").json_data(session.status()).ok(),
+    let (tx, out) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        if let Ok(first) = Event::default().event("status").json_data(session.status())
+            && tx.send(Ok(first)).await.is_err()
+        {
+            return;
+        }
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let ev = tokio::select! {
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                msg = rx.recv() => match msg {
+                    Ok((name, payload)) => Event::default().event(name).json_data(payload).ok(),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        Event::default().event("status").json_data(session.status()).ok()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if let Some(ev) = ev
+                && tx.send(Ok(ev)).await.is_err()
+            {
+                break;
+            }
+        }
     });
-    let stream = tokio_stream::iter(first).chain(live).map(Ok);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(ReceiverStream::new(out)).keep_alive(KeepAlive::default())
 }
 
 async fn pdf(State(st): State<AppState>, Path(doc): Path<DocId>) -> Response {
@@ -331,7 +362,8 @@ mod tests {
         let assets: Assets = Arc::new(|path| {
             (path == "/index.html").then(|| (b"<html>ui</html>".to_vec(), "text/html".to_owned()))
         });
-        (router(session.clone(), TOKEN.into(), assets), session)
+        let (_tx, rx) = watch::channel(false);
+        (router(session.clone(), TOKEN.into(), assets, rx), session)
     }
 
     async fn send(app: &Router, req: axum::http::Request<Body>) -> Response {
@@ -426,6 +458,12 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         assert_eq!(doc.status().current_page, 2);
+
+        // Large sketch payload (> 2 MiB default Axum limit) succeeds
+        let big_png = "A".repeat(3 * 1024 * 1024);
+        let big = json!([{ "id": "c2", "kind": "area", "page": 1, "comment": "sketch", "image": big_png }]);
+        let r = send(&app, post(format!("/remote/feedback/{}", doc.id), big)).await;
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
 
     #[test]

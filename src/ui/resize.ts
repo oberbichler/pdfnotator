@@ -54,8 +54,22 @@ function attach(p: Panel): void {
     const startW = panel.getBoundingClientRect().width;
     const sign = p.edge === "left" ? -1 : 1; // dragging the left edge leftwards widens
     document.body.classList.add("resizing");
-    const move = (ev: PointerEvent) => setWidth(p, startW + sign * (ev.clientX - startX));
+    let raf = 0;
+    let pendingX = startX;
+    const move = (ev: PointerEvent) => {
+      pendingX = ev.clientX;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setWidth(p, startW + sign * (pendingX - startX));
+      });
+    };
     const end = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+        setWidth(p, startW + sign * (pendingX - startX));
+      }
       handle.removeEventListener("pointermove", move);
       document.body.classList.remove("resizing");
       save(storageKey(p), root.style.getPropertyValue(p.cssVar) || null);

@@ -17,6 +17,7 @@ let outlineEl: HTMLElement;
 let observer: IntersectionObserver;
 let outlineVersion = -1;
 let flatOutline: { item: OutlineItem; el: HTMLElement }[] = [];
+let lastBadgeSig = "";
 
 // ---------- visibility ----------
 
@@ -52,7 +53,7 @@ function buildThumbs(): void {
     }),
   );
   markCurrent(viewer.currentPage);
-  renderBadges(state);
+  renderBadges(state, true);
 }
 
 async function renderThumb(item: HTMLElement): Promise<void> {
@@ -72,11 +73,17 @@ async function renderThumb(item: HTMLElement): Promise<void> {
 }
 
 /** Number of open comments per page as small badges. */
-function renderBadges(s: State): void {
+function renderBadges(s: State, force = false): void {
   const counts = new Map<number, number>();
   for (const c of activeDoc(s)?.comments ?? []) {
     if (c.page && c.status !== "resolved") counts.set(c.page, (counts.get(c.page) ?? 0) + 1);
   }
+  const sig = [...counts.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([p, n]) => `${p}:${n}`)
+    .join(",");
+  if (!force && sig === lastBadgeSig) return;
+  lastBadgeSig = sig;
   for (const item of thumbs.querySelectorAll<HTMLElement>(".thumb")) {
     item.querySelector(".thumb-badge")?.remove();
     const n = counts.get(Number(item.dataset.page));
@@ -124,21 +131,34 @@ function outlineList(items: OutlineItem[], depth: number): HTMLElement {
     row.style.paddingLeft = `${8 + depth * 14}px`;
     if (item.children.length) {
       const toggle = h("button", "outline-toggle");
+      toggle.type = "button";
+      toggle.setAttribute("aria-label", item.title);
       toggle.append(icon("chevron", 12));
+      const initialCollapsed = depth >= 1;
+      if (initialCollapsed) li.classList.add("collapsed");
+      li.setAttribute("aria-expanded", String(!initialCollapsed));
       toggle.addEventListener("click", (e) => {
         e.stopPropagation();
-        li.classList.toggle("collapsed");
+        const collapsed = li.classList.toggle("collapsed");
+        li.setAttribute("aria-expanded", String(!collapsed));
       });
       row.append(toggle);
-      if (depth >= 1) li.classList.add("collapsed");
     } else {
       row.append(h("span", "outline-spacer"));
     }
     const title = h("span", "outline-title", item.title);
     row.append(title);
     if (item.page >= 0) {
+      row.tabIndex = 0;
       row.append(h("span", "outline-page", String(item.page + 1)));
-      row.addEventListener("click", () => viewer.scrollToPage(item.page + 1, item.frac));
+      const go = () => viewer.scrollToPage(item.page + 1, item.frac);
+      row.addEventListener("click", go);
+      row.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          go();
+        }
+      });
     } else {
       row.classList.add("unresolved");
     }
@@ -167,18 +187,22 @@ function highlightSection(page: number): void {
 
 // ---------- wiring ----------
 
-function render(s: State): void {
+function render(s: State, forceBadges = false): void {
   document.body.classList.toggle("nav-open", s.navOpen);
+  byId("navigator").inert = !s.navOpen;
   const button = byId("btn-nav");
   button.classList.toggle("active", s.navOpen);
   button.setAttribute("aria-pressed", String(s.navOpen));
+  button.setAttribute("aria-expanded", String(s.navOpen));
   for (const b of document.querySelectorAll<HTMLButtonElement>("#nav-tabs button")) {
-    b.classList.toggle("active", b.dataset.navTab === s.navTab);
+    const active = b.dataset.navTab === s.navTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
   }
   thumbs.classList.toggle("hidden", s.navTab !== "pages");
   outlineEl.classList.toggle("hidden", s.navTab !== "outline");
   if (s.navOpen && s.navTab === "outline") void buildOutline();
-  renderBadges(s);
+  renderBadges(s, forceBadges);
 }
 
 export function initNavigator(v: Viewer): {
@@ -203,12 +227,12 @@ export function initNavigator(v: Viewer): {
   for (const b of document.querySelectorAll<HTMLButtonElement>("#nav-tabs button")) {
     b.addEventListener("click", () => setTab(b.dataset.navTab as NavTab));
   }
-  subscribe(render);
+  subscribe((s) => render(s));
   onLocaleChange(() => {
     outlineVersion = -1;
-    render(state);
+    render(state, true);
   });
-  render(state);
+  render(state, true);
 
   return {
     onDocumentLoaded(isReload) {

@@ -19,6 +19,7 @@ export function rectFromPoints(a: readonly [number, number], b: readonly [number
 
 /** Express a client-space box relative to a page box. */
 export function normalizeBox(box: Box, page: Box): NRect {
+  if (!page.width || !page.height) return [0, 0, 0, 0];
   return [
     (box.left - page.left) / page.width,
     (box.top - page.top) / page.height,

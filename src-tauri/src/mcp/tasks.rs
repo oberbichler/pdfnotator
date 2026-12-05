@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -22,6 +22,23 @@ pub const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities"
 pub const POLL_INTERVAL_MS: u64 = 1000;
 /// How long a task can be fetched after its wait ended at the latest.
 const KEEP_FINISHED: Duration = Duration::from_secs(600);
+/// A working task nobody polled for this long was abandoned (crashed client):
+/// its wait stops, so it cannot take the user's next comments.
+pub const ABANDONED: Duration = Duration::from_secs(30);
+/// Comments in a result nobody fetched within this time go back to the queue.
+pub const UNFETCHED: Duration = Duration::from_secs(60);
+
+/// Puts the comments of an undelivered result back (see `Document::requeue`).
+pub type Requeue = Box<dyn FnOnce() + Send>;
+
+/// Outcome of [`Tasks::cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancel {
+    Cancelled,
+    /// Completed (or cancelled) before: a terminal task cannot be cancelled.
+    Finished,
+    Unknown,
+}
 
 /// Did the client declare the Tasks extension on this request?
 pub fn declared(params: &Value) -> bool {
@@ -55,13 +72,28 @@ enum State {
     Cancelled,
 }
 
-#[derive(Debug)]
 struct Entry {
     created: SystemTime,
     updated: SystemTime,
     ttl: Duration,
     state: State,
     cancel: Arc<Notify>,
+    /// Notified when an undelivered result is fetched, cancelled or expired, so the
+    /// unfetched-requeue sleeper ends right away instead of idling for `UNFETCHED`.
+    settled: Arc<Notify>,
+    /// Last `tasks/get` (or creation).
+    polled: Instant,
+    /// Set while a completed result with comments was not fetched yet.
+    undelivered: Option<Requeue>,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("state", &self.state)
+            .field("undelivered", &self.undelivered.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Entry {
@@ -77,16 +109,20 @@ impl Entry {
             "createdAt": rfc3339(self.created),
             "lastUpdatedAt": rfc3339(self.updated),
             "ttlMs": u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX),
-            "pollIntervalMs": POLL_INTERVAL_MS,
         });
-        let (status, result) = match &self.state {
-            State::Working => ("working", None),
-            State::Completed(result) => ("completed", Some(result.clone())),
-            State::Cancelled => ("cancelled", None),
-        };
-        v["status"] = status.into();
-        if let Some(result) = result {
-            v["result"] = result;
+        match &self.state {
+            State::Working => {
+                v["status"] = "working".into();
+                v["statusMessage"] = "Waiting for user feedback".into();
+                v["pollIntervalMs"] = POLL_INTERVAL_MS.into();
+            }
+            State::Completed(result) => {
+                v["status"] = "completed".into();
+                v["result"] = result.clone();
+            }
+            State::Cancelled => {
+                v["status"] = "cancelled".into();
+            }
         }
         v
     }
@@ -110,51 +146,149 @@ impl Tasks {
             ttl: work + KEEP_FINISHED,
             state: State::Working,
             cancel: Arc::new(Notify::new()),
+            settled: Arc::new(Notify::new()),
+            polled: Instant::now(),
+            undelivered: None,
         };
         let created = entry.describe(&id, "task");
         let cancel = entry.cancel.clone();
-        let mut map = self.map.lock().unwrap();
-        map.retain(|_, e| !e.expired(now));
-        map.insert(id.clone(), entry);
+        let expired = {
+            let mut map = self.map.lock().unwrap();
+            let expired = Self::sweep(&mut map, now);
+            map.insert(id.clone(), entry);
+            expired
+        };
+        run(expired);
         (id, cancel, created)
     }
 
-    /// Store the result of a finished task (ignored once it was cancelled).
-    pub fn complete(&self, id: &str, result: Value) {
-        if let Some(e) = self.map.lock().unwrap().get_mut(id)
-            && matches!(e.state, State::Working)
-        {
-            e.state = State::Completed(result);
-            e.updated = SystemTime::now();
-        }
+    /// Remove expired tasks; returns the requeues of their unfetched comments.
+    fn sweep(map: &mut HashMap<String, Entry>, now: SystemTime) -> Vec<Requeue> {
+        let mut requeues = Vec::new();
+        map.retain(|_, e| {
+            if e.expired(now) {
+                if let Some(req) = e.undelivered.take() {
+                    e.settled.notify_one();
+                    requeues.push(req);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        requeues
     }
 
-    /// `tasks/get` result, `None` for unknown or expired tasks.
+    /// Store the result of a finished task. `requeue` puts its comments back
+    /// should the result never be fetched (or the task was cancelled meanwhile).
+    /// Returns a signal notified once the undelivered result is fetched or dropped
+    /// (`None` if there were no comments to guard).
+    pub fn complete(&self, id: &str, result: Value, requeue: Option<Requeue>) -> Option<Arc<Notify>> {
+        let (unused, settled) = {
+            let mut map = self.map.lock().unwrap();
+            match map.get_mut(id) {
+                Some(e) if matches!(e.state, State::Working) => {
+                    e.state = State::Completed(result);
+                    e.updated = SystemTime::now();
+                    let settled = requeue.is_some().then(|| e.settled.clone());
+                    e.undelivered = requeue;
+                    (None, settled)
+                }
+                _ => (requeue, None),
+            }
+        };
+        run(unused);
+        settled
+    }
+
+    /// `tasks/get` result, `None` for unknown or expired tasks. Fetching a
+    /// completed result delivers its comments.
     pub fn get(&self, id: &str) -> Option<Value> {
         let now = SystemTime::now();
-        let mut map = self.map.lock().unwrap();
-        map.retain(|_, e| !e.expired(now));
-        map.get(id).map(|e| e.describe(id, "complete"))
-    }
-
-    /// Cancel a task; `false` if unknown.
-    pub fn cancel(&self, id: &str) -> bool {
-        let mut map = self.map.lock().unwrap();
-        let Some(e) = map.get_mut(id) else {
-            return false;
+        let (result, expired) = {
+            let mut map = self.map.lock().unwrap();
+            if map.get(id).is_some_and(|e| e.expired(now)) {
+                let expired = map.remove(id).and_then(|mut e| {
+                    let req = e.undelivered.take();
+                    if req.is_some() {
+                        e.settled.notify_one();
+                    }
+                    req
+                });
+                (None, expired)
+            } else {
+                let result = map.get_mut(id).map(|e| {
+                    e.polled = Instant::now();
+                    if matches!(e.state, State::Completed(_)) && e.undelivered.take().is_some() {
+                        e.settled.notify_one();
+                    }
+                    e.describe(id, "complete")
+                });
+                (result, None)
+            }
         };
-        if matches!(e.state, State::Working) {
-            e.state = State::Cancelled;
-            e.updated = SystemTime::now();
-            // notify_one keeps a permit, so a cancel that races ahead of the wait is not lost
-            e.cancel.notify_one();
-        }
-        true
+        run(expired);
+        result
     }
 
-    /// Whether a task with this id exists (for `tasks/update`).
+    /// Cancel a working task. A finished one stays as it is, but comments in a
+    /// result that was never fetched go back to the queue.
+    pub fn cancel(&self, id: &str) -> Cancel {
+        let (outcome, requeue) = {
+            let mut map = self.map.lock().unwrap();
+            let Some(e) = map.get_mut(id) else {
+                return Cancel::Unknown;
+            };
+            if matches!(e.state, State::Working) {
+                e.state = State::Cancelled;
+                e.updated = SystemTime::now();
+                // notify_one keeps a permit, so a cancel that races ahead of the wait is not lost
+                e.cancel.notify_one();
+                (Cancel::Cancelled, None)
+            } else {
+                let req = e.undelivered.take();
+                if req.is_some() {
+                    e.settled.notify_one();
+                }
+                (Cancel::Finished, req)
+            }
+        };
+        run(requeue);
+        outcome
+    }
+
+    /// Time since a working task was last polled (`None` if not working).
+    pub fn idle(&self, id: &str) -> Option<Duration> {
+        let map = self.map.lock().unwrap();
+        let e = map.get(id)?;
+        matches!(e.state, State::Working).then(|| e.polled.elapsed())
+    }
+
+    /// Put the comments of a completed but unfetched result back in the queue
+    /// and expire the task so a late `tasks/get` cannot deliver them a second time.
+    pub fn release_unfetched(&self, id: &str) {
+        let requeue = {
+            let mut map = self.map.lock().unwrap();
+            let req = map.get_mut(id).and_then(|e| e.undelivered.take());
+            if req.is_some() {
+                map.remove(id);
+            }
+            req
+        };
+        run(requeue);
+    }
+
+    /// Whether a non-expired task with this id exists (for `tasks/update`).
     pub fn contains(&self, id: &str) -> bool {
-        self.map.lock().unwrap().contains_key(id)
+        let now = SystemTime::now();
+        self.map.lock().unwrap().get(id).is_some_and(|e| !e.expired(now))
+    }
+}
+
+/// Run requeues outside the task map's lock (they lock the document).
+fn run(requeues: impl IntoIterator<Item = Requeue>) {
+    for requeue in requeues {
+        requeue();
     }
 }
 
@@ -211,7 +345,7 @@ mod tests {
         assert_eq!(tasks.get(&id).unwrap()["resultType"], "complete");
         assert_eq!(tasks.get(&id).unwrap()["status"], "working");
 
-        tasks.complete(&id, json!({ "content": [] }));
+        tasks.complete(&id, json!({ "content": [] }), None);
         let done = tasks.get(&id).unwrap();
         assert_eq!(done["status"], "completed");
         assert_eq!(done["result"]["content"], json!([]));
@@ -222,10 +356,95 @@ mod tests {
     async fn cancelling_signals_the_work_and_wins_over_a_late_result() {
         let tasks = Tasks::default();
         let (id, cancel, _) = tasks.create(Duration::from_secs(60));
-        assert!(tasks.cancel(&id));
+        assert_eq!(tasks.cancel(&id), Cancel::Cancelled);
         cancel.notified().await; // permit stored
-        tasks.complete(&id, json!({ "content": [] }));
+        let requeued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = requeued.clone();
+        tasks.complete(
+            &id,
+            json!({ "content": [] }),
+            Some(Box::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        );
         assert_eq!(tasks.get(&id).unwrap()["status"], "cancelled");
-        assert!(!tasks.cancel("nope"));
+        assert!(
+            requeued.load(std::sync::atomic::Ordering::SeqCst),
+            "a late result's comments go back"
+        );
+        assert_eq!(tasks.cancel("nope"), Cancel::Unknown);
+    }
+
+    fn flagged() -> (Arc<std::sync::atomic::AtomicBool>, Requeue) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        (
+            flag,
+            Box::new(move || f.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+    }
+
+    #[test]
+    fn fetched_results_are_delivered_unfetched_ones_go_back() {
+        let tasks = Tasks::default();
+        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (flag, requeue) = flagged();
+        tasks.complete(&id, json!({}), Some(requeue));
+        tasks.get(&id);
+        tasks.release_unfetched(&id);
+        assert!(
+            !flag.load(std::sync::atomic::Ordering::SeqCst),
+            "fetched: delivered"
+        );
+
+        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (flag, requeue) = flagged();
+        tasks.complete(&id, json!({}), Some(requeue));
+        tasks.release_unfetched(&id);
+        assert!(
+            flag.load(std::sync::atomic::Ordering::SeqCst),
+            "never fetched: back to the queue"
+        );
+        assert!(
+            tasks.get(&id).is_none(),
+            "expired after requeue so comments cannot be delivered twice"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_finished_task_is_refused_but_saves_its_comments() {
+        let tasks = Tasks::default();
+        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (flag, requeue) = flagged();
+        tasks.complete(&id, json!({}), Some(requeue));
+        assert_eq!(tasks.cancel(&id), Cancel::Finished);
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(tasks.get(&id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn tracks_how_long_a_working_task_was_not_polled() {
+        let tasks = Tasks::default();
+        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        assert!(tasks.idle(&id).unwrap() < Duration::from_secs(1));
+        tasks.complete(&id, json!({}), None);
+        assert_eq!(tasks.idle(&id), None);
+    }
+
+    #[tokio::test]
+    async fn fetching_completed_task_signals_settled_immediately() {
+        let tasks = Tasks::default();
+        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (_, requeue) = flagged();
+        let settled = tasks
+            .complete(&id, json!({ "content": [] }), Some(requeue))
+            .unwrap();
+        assert!(tasks.get(&id).is_some());
+        tokio::time::timeout(Duration::from_millis(50), settled.notified())
+            .await
+            .expect("settled must be notified on fetch");
+
+        let (id2, _, _) = tasks.create(Duration::from_secs(60));
+        assert!(tasks.complete(&id2, json!({ "content": [] }), None).is_none());
     }
 }

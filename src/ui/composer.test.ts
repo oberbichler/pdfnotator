@@ -70,4 +70,25 @@ describe("composer", () => {
     openComposer(anchor, { id: "c1", kind: "area", page: 1, rect: [0, 0, 1, 1] }, { label: "x" });
     expect(document.querySelector('[data-mode="replace"]')?.classList.contains("hidden")).toBe(true);
   });
+
+  it("closes on outside click in replace mode when quote is unchanged, but keeps edited text", () => {
+    openComposer(anchor, draft("c1"), { label: "p. 1", quote: "old text", mode: "replace" });
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(isComposerOpen()).toBe(false);
+
+    openComposer(anchor, draft("c2"), { label: "p. 1", quote: "old text", mode: "replace" });
+    input().value = "new text";
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(isComposerOpen()).toBe(true);
+  });
+
+  it("stops Enter propagation so global Cmd+Enter does not double-trigger", () => {
+    const docKey = vi.fn();
+    document.addEventListener("keydown", docKey);
+    openComposer(anchor, draft("c1"), { label: "p. 1", quote: "old text" });
+    input().value = "hello";
+    input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    expect(docKey).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", docKey);
+  });
 });

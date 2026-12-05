@@ -27,11 +27,13 @@ export interface PageView {
   renderingKey: string;
   task: RenderTask | null;
   pendingText: HTMLDivElement | null; // text layer waiting to be swapped in
+  lastTouched: number;
 }
 
 interface Anchor {
   index: number;
   frac: number;
+  xFrac?: number;
 }
 
 /** Zoom and scroll position — saved per tab and restored when switching back. */
@@ -40,6 +42,7 @@ export interface ViewState {
   fitWidth: boolean;
   page: number;
   frac: number;
+  xFrac?: number;
 }
 
 /** Entry of the PDF outline (bookmarks), resolved to a page. */
@@ -60,6 +63,18 @@ export const MAX_SCALE = 6;
 export const PREVIEW_SIZE = 640;
 /** Re-render this long after the last pinch step (canvases are CSS-stretched meanwhile). */
 const ZOOM_RENDER_DELAY = 140;
+/** Cap canvas backing store per page (~64 MiB RGBA) to prevent Retina/iPad WebKit OOM at high zoom. */
+const MAX_CANVAS_PIXELS = 16_777_216;
+/** Maximum off-screen rendered pages kept in memory before LRU eviction. */
+const MAX_RESIDENT_PAGES = 16;
+/** Maximum concurrent pdf.js page renders. */
+const MAX_CONCURRENT_RENDERS = 3;
+
+interface DocHandle {
+  doc: PDFDocumentProxy;
+  refs: number;
+  disposed: boolean;
+}
 
 export class Viewer {
   doc: PDFDocumentProxy | null = null;
@@ -69,11 +84,19 @@ export class Viewer {
   currentPage = 1;
 
   private worker = new pdfjs.PDFWorker();
+  private handle: DocHandle | null = null;
   private docKey = 0;
   private loadGen = 0;
+  private touchSeq = 0;
   private visible = new Set<PageView>();
+  private pageByEl = new WeakMap<Element, PageView>();
   private observer: IntersectionObserver;
+  private resizeObserver: ResizeObserver;
   private renderScheduled = false;
+  private scrollRaf = 0;
+  private resizeTimer = 0;
+  private lastReportedPage = -1;
+  private lastReportedCount = -1;
   /** while true, text layer swaps are deferred so selections survive reloads */
   textSwapBlocked: (textLayer: HTMLElement) => boolean = () => false;
 
@@ -93,19 +116,57 @@ export class Viewer {
     this.observer = new IntersectionObserver(
       (entries) => {
         for (const e of entries) {
-          const pv = this.pages.find((p) => p.el === e.target);
+          const pv = this.pageByEl.get(e.target);
           if (!pv) continue;
-          if (e.isIntersecting) this.visible.add(pv);
-          else this.visible.delete(pv);
+          if (e.isIntersecting) {
+            this.visible.add(pv);
+            pv.lastTouched = ++this.touchSeq;
+          } else {
+            this.visible.delete(pv);
+          }
         }
         this.scheduleRender();
       },
       { root: scrollEl, rootMargin: "75% 0px" },
     );
-    scrollEl.addEventListener("scroll", () => this.updateCurrentPage(), { passive: true });
-    new ResizeObserver(() => {
-      if (this.fitWidth && this.doc) this.setScale(this.computeFitScale(), true);
-    }).observe(scrollEl);
+    scrollEl.addEventListener(
+      "scroll",
+      () => {
+        if (this.scrollRaf) return;
+        this.scrollRaf = requestAnimationFrame(() => {
+          this.scrollRaf = 0;
+          this.updateCurrentPage();
+        });
+      },
+      { passive: true },
+    );
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.fitWidth || !this.doc) return;
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = window.setTimeout(() => {
+        if (this.fitWidth && this.doc) this.setScale(this.computeFitScale(), true);
+      }, 60);
+    });
+    this.resizeObserver.observe(scrollEl);
+  }
+
+  /** Borrow the active document so a concurrent reload won't destroy it mid-operation. */
+  private async withDoc<T>(fn: (doc: PDFDocumentProxy) => Promise<T>): Promise<T> {
+    const h = this.handle;
+    if (!h) throw new Error("no document loaded");
+    h.refs++;
+    try {
+      return await fn(h.doc);
+    } finally {
+      h.refs--;
+      if (h.disposed && h.refs === 0) void h.doc.loadingTask.destroy();
+    }
+  }
+
+  private releaseDoc(h: DocHandle | null): void {
+    if (!h) return;
+    h.disposed = true;
+    if (h.refs === 0) void h.doc.loadingTask.destroy();
   }
 
   /** Load a PDF. On reload the visible pages are re-rendered off-screen and swapped in place. */
@@ -116,11 +177,12 @@ export class Viewer {
       void doc.loadingTask.destroy();
       return;
     }
-    const sizes: [number, number][] = [];
-    for (let i = 1; i <= doc.numPages; i++) {
-      const vp = (await doc.getPage(i)).getViewport({ scale: 1 });
-      sizes.push([vp.width, vp.height]);
-    }
+    const sizes: [number, number][] = await Promise.all(
+      Array.from({ length: doc.numPages }, async (_, i) => {
+        const vp = (await doc.getPage(i + 1)).getViewport({ scale: 1 });
+        return [vp.width, vp.height] as [number, number];
+      }),
+    );
     if (gen !== this.loadGen) {
       void doc.loadingTask.destroy();
       return;
@@ -128,29 +190,24 @@ export class Viewer {
 
     const sizesChanged =
       sizes.length !== this.pages.length ||
-      sizes.some(([w, h], i) => this.pages[i].w !== w || this.pages[i].h !== h);
+      sizes.some(([w, h], i) => this.pages[i]?.w !== w || this.pages[i]?.h !== h);
     const anchor = isReload && sizesChanged ? this.captureAnchor() : null;
 
-    const old = this.doc;
+    const oldHandle = this.handle;
+    this.handle = { doc, refs: 0, disposed: false };
     this.doc = doc;
     this.docKey++;
 
     if (!isReload) {
-      for (const pv of this.pages) {
-        pv.task?.cancel();
-        this.observer.unobserve(pv.el);
-        pv.el.remove();
-      }
+      for (const pv of this.pages) this.teardownPage(pv);
       this.pages = [];
       this.visible.clear();
     }
 
     // grow / shrink page list
     for (const pv of this.pages.splice(sizes.length)) {
-      pv.task?.cancel();
-      this.observer.unobserve(pv.el);
+      this.teardownPage(pv);
       this.visible.delete(pv);
-      pv.el.remove();
     }
     sizes.forEach(([w, h], i) => {
       let pv = this.pages[i];
@@ -170,16 +227,34 @@ export class Viewer {
     this.layout();
     if (anchor) this.restoreAnchor(anchor);
     if (!isReload) {
-      if (restore) this.restoreAnchor({ index: restore.page, frac: restore.frac });
-      else this.scrollEl.scrollTop = 0;
+      if (restore) this.restoreAnchor({ index: restore.page, frac: restore.frac, xFrac: restore.xFrac });
+      else {
+        this.scrollEl.scrollTop = 0;
+        this.scrollEl.scrollLeft = 0;
+      }
     }
 
     this.textCache = null;
     await this.renderVisibleNow();
-    // old document's canvases are already painted; safe to free it
-    void old?.loadingTask.destroy();
-    this.updateCurrentPage();
+    // old document's canvases are already painted; safe to free once in-flight ops finish
+    this.releaseDoc(oldHandle);
+    if (gen !== this.loadGen) return;
+    this.updateCurrentPage(true);
     this.hooks.onDocumentLoaded?.(isReload);
+  }
+
+  private teardownPage(pv: PageView): void {
+    pv.task?.cancel();
+    pv.task = null;
+    this.observer.unobserve(pv.el);
+    this.pageByEl.delete(pv.el);
+    if (pv.canvas) {
+      pv.canvas.width = 0;
+      pv.canvas.height = 0;
+      pv.canvas.remove();
+      pv.canvas = null;
+    }
+    pv.el.remove();
   }
 
   private createPage(index: number, w: number, h: number): PageView {
@@ -202,7 +277,9 @@ export class Viewer {
       renderingKey: "",
       task: null,
       pendingText: null,
+      lastTouched: 0,
     };
+    this.pageByEl.set(el, pv);
     this.observer.observe(el);
     this.hooks.onPageCreated?.(pv);
     return pv;
@@ -220,7 +297,8 @@ export class Viewer {
 
   computeFitScale(): number {
     if (!this.pages.length) return 1;
-    const maxW = Math.max(...this.pages.map((p) => p.w));
+    let maxW = 1;
+    for (const p of this.pages) if (p.w > maxW) maxW = p.w;
     const avail = this.scrollEl.clientWidth - PADDING * 2;
     return Math.max(MIN_SCALE, Math.min(4, avail / maxW));
   }
@@ -265,8 +343,9 @@ export class Viewer {
         break;
       }
     }
-    const fx = (cx - pv.el.offsetLeft) / pv.el.offsetWidth;
-    const fy = (cy - pv.el.offsetTop) / pv.el.offsetHeight;
+    if (!pv) return;
+    const fx = pv.el.offsetWidth > 0 ? (cx - pv.el.offsetLeft) / pv.el.offsetWidth : 0;
+    const fy = pv.el.offsetHeight > 0 ? (cy - pv.el.offsetTop) / pv.el.offsetHeight : 0;
 
     this.scale = scale;
     this.layout();
@@ -286,7 +365,9 @@ export class Viewer {
   /** Current zoom and scroll position. */
   viewState(): ViewState | null {
     const a = this.captureAnchor();
-    return a ? { scale: this.scale, fitWidth: this.fitWidth, page: a.index, frac: a.frac } : null;
+    return a
+      ? { scale: this.scale, fitWidth: this.fitWidth, page: a.index, frac: a.frac, xFrac: a.xFrac }
+      : null;
   }
 
   /** Version of the loaded document; changes on every (re)load. */
@@ -297,26 +378,34 @@ export class Viewer {
   /** Remove all pages (no document open). */
   clear(): void {
     this.loadGen++;
-    for (const pv of this.pages) {
-      pv.task?.cancel();
-      this.observer.unobserve(pv.el);
-      pv.el.remove();
+    clearTimeout(this.zoomRenderTimer);
+    clearTimeout(this.resizeTimer);
+    if (this.scrollRaf) {
+      cancelAnimationFrame(this.scrollRaf);
+      this.scrollRaf = 0;
     }
+    for (const pv of this.pages) this.teardownPage(pv);
     this.pages = [];
     this.visible.clear();
-    void this.doc?.loadingTask.destroy();
+    this.releaseDoc(this.handle);
+    this.handle = null;
     this.doc = null;
     this.docKey++;
     this.textCache = null;
+    this.lastReportedPage = 0;
+    this.lastReportedCount = 0;
     this.hooks.onPageChange?.(0, 0);
   }
 
   private captureAnchor(): Anchor | null {
     const top = this.scrollEl.scrollTop;
+    const maxScrollX = Math.max(0, this.scrollEl.scrollWidth - this.scrollEl.clientWidth);
+    const xFrac = maxScrollX > 0 ? this.scrollEl.scrollLeft / maxScrollX : 0;
     for (const pv of this.pages) {
       const bottom = pv.el.offsetTop + pv.el.offsetHeight + PAGE_GAP;
       if (bottom > top) {
-        return { index: pv.index, frac: (top - pv.el.offsetTop) / pv.el.offsetHeight };
+        const h = pv.el.offsetHeight || 1;
+        return { index: pv.index, frac: (top - pv.el.offsetTop) / h, xFrac };
       }
     }
     return null;
@@ -326,19 +415,28 @@ export class Viewer {
     const pv = this.pages[Math.min(a.index, this.pages.length - 1)];
     if (!pv) return;
     this.scrollEl.scrollTop = pv.el.offsetTop + a.frac * pv.el.offsetHeight;
+    if (a.xFrac !== undefined) {
+      const maxScrollX = Math.max(0, this.scrollEl.scrollWidth - this.scrollEl.clientWidth);
+      this.scrollEl.scrollLeft = a.xFrac * maxScrollX;
+    }
   }
 
-  private updateCurrentPage() {
+  private updateCurrentPage(force = false) {
     const mid = this.scrollEl.scrollTop + this.scrollEl.clientHeight / 3;
     let cur = 1;
     for (const pv of this.pages) {
       if (pv.el.offsetTop <= mid) cur = pv.index + 1;
       else break;
     }
+    const count = this.pages.length;
     if (cur !== this.currentPage || !this.doc) {
       this.currentPage = cur;
     }
-    this.hooks.onPageChange?.(cur, this.pages.length);
+    if (force || cur !== this.lastReportedPage || count !== this.lastReportedCount) {
+      this.lastReportedPage = cur;
+      this.lastReportedCount = count;
+      this.hooks.onPageChange?.(cur, count);
+    }
   }
 
   scrollToPage(page: number, frac = 0) {
@@ -356,6 +454,34 @@ export class Viewer {
     });
   }
 
+  private evictDistantPages() {
+    const candidates = this.pages.filter(
+      (pv) =>
+        pv.canvas &&
+        !this.visible.has(pv) &&
+        !pv.renderingKey &&
+        (!pv.textLayer || !this.textSwapBlocked(pv.textLayer)),
+    );
+    const totalRendered = this.pages.reduce((n, pv) => n + (pv.canvas ? 1 : 0), 0);
+    let excess = totalRendered - MAX_RESIDENT_PAGES;
+    if (excess <= 0 || !candidates.length) return;
+    candidates.sort((a, b) => a.lastTouched - b.lastTouched);
+    for (const pv of candidates) {
+      if (excess <= 0) break;
+      if (pv.canvas) {
+        pv.canvas.width = 0;
+        pv.canvas.height = 0;
+        pv.canvas.remove();
+        pv.canvas = null;
+      }
+      pv.textLayer?.remove();
+      pv.textLayer = null;
+      pv.pendingText = null;
+      pv.renderedKey = "";
+      excess--;
+    }
+  }
+
   private async renderVisibleNow() {
     const viewMid = this.scrollEl.scrollTop + this.scrollEl.clientHeight / 2;
     const list = [...this.visible].sort(
@@ -363,55 +489,84 @@ export class Viewer {
         Math.abs(a.el.offsetTop + a.el.offsetHeight / 2 - viewMid) -
         Math.abs(b.el.offsetTop + b.el.offsetHeight / 2 - viewMid),
     );
-    await Promise.all(list.map((pv) => this.renderPage(pv)));
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const pv = list[next++];
+        if (pv) await this.renderPage(pv);
+      }
+    };
+    const count = Math.min(MAX_CONCURRENT_RENDERS, list.length);
+    await Promise.all(Array.from({ length: count }, worker));
+    this.evictDistantPages();
   }
 
   private async renderPage(pv: PageView) {
-    const doc = this.doc;
-    if (!doc) return;
+    const h = this.handle;
+    if (!h) return;
     const scale = this.scale;
     const key = `${this.docKey}@${scale}`;
     if (pv.renderedKey === key || pv.renderingKey === key) return;
     pv.renderingKey = key;
+    pv.lastTouched = ++this.touchSeq;
     pv.task?.cancel();
 
     try {
-      const page = await doc.getPage(pv.index + 1);
-      if (pv.renderingKey !== key) return;
-      const vp = page.getViewport({ scale });
-      const dpr = window.devicePixelRatio || 1;
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.floor(vp.width * dpr);
-      canvas.height = Math.floor(vp.height * dpr);
-      const task = page.render({
-        canvas,
-        viewport: vp,
-        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
-      });
-      pv.task = task;
-      await task.promise;
-      if (pv.renderingKey !== key) return;
+      await this.withDoc(async (doc) => {
+        const page = await doc.getPage(pv.index + 1);
+        if (pv.renderingKey !== key) return;
+        const vp = page.getViewport({ scale });
+        const rawDpr = window.devicePixelRatio || 1;
+        const pixelArea = Math.max(1, vp.width * vp.height);
+        const maxDpr = Math.sqrt(MAX_CANVAS_PIXELS / pixelArea);
+        const dpr = Math.max(0.5, Math.min(rawDpr, maxDpr));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.floor(vp.width * dpr));
+        canvas.height = Math.max(1, Math.floor(vp.height * dpr));
+        const task = page.render({
+          canvas,
+          viewport: vp,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        });
+        pv.task = task;
+        await task.promise;
+        if (pv.renderingKey !== key) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return;
+        }
 
-      const tl = document.createElement("div");
-      tl.className = "textLayer";
-      const textLayer = new pdfjs.TextLayer({
-        textContentSource: page.streamTextContent(),
-        container: tl,
-        viewport: vp,
-      });
-      await textLayer.render();
-      if (pv.renderingKey !== key) return;
-      const eoc = document.createElement("div");
-      eoc.className = "endOfContent";
-      tl.append(eoc);
+        const tl = document.createElement("div");
+        tl.className = "textLayer";
+        const textLayer = new pdfjs.TextLayer({
+          textContentSource: page.streamTextContent(),
+          container: tl,
+          viewport: vp,
+        });
+        await textLayer.render();
+        if (pv.renderingKey !== key) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return;
+        }
+        const eoc = document.createElement("div");
+        eoc.className = "endOfContent";
+        tl.append(eoc);
 
-      // swap canvas in a single frame — no blank state in between
-      if (pv.canvas) pv.canvas.replaceWith(canvas);
-      else pv.el.prepend(canvas);
-      pv.canvas = canvas;
-      pv.pendingText = tl;
-      this.flushTextSwap(pv);
-      pv.renderedKey = key;
+        // swap canvas in a single frame — no blank state in between
+        const oldCanvas = pv.canvas;
+        if (oldCanvas) {
+          oldCanvas.replaceWith(canvas);
+          oldCanvas.width = 0;
+          oldCanvas.height = 0;
+        } else {
+          pv.el.prepend(canvas);
+        }
+        pv.canvas = canvas;
+        pv.pendingText = tl;
+        this.flushTextSwap(pv);
+        pv.renderedKey = key;
+      });
     } catch (e: unknown) {
       if ((e as { name?: string })?.name !== "RenderingCancelledException") console.warn(e);
     } finally {
@@ -435,7 +590,7 @@ export class Viewer {
 
   pageOf(node: Node | null): PageView | undefined {
     const el = (node instanceof Element ? node : node?.parentElement)?.closest(".page");
-    return this.pages.find((p) => p.el === el);
+    return el ? this.pageByEl.get(el) : undefined;
   }
 
   private textCache: Promise<string[]> | null = null;
@@ -445,67 +600,63 @@ export class Viewer {
    * concatenated, line ends as a space). Cached per document version.
    */
   pageTexts(): Promise<string[]> {
-    const doc = this.doc;
-    if (!doc) return Promise.resolve([]);
-    this.textCache ??= (async () => {
-      const texts: string[] = [];
-      for (let i = 1; i <= doc.numPages; i++) {
-        const content = await (await doc.getPage(i)).getTextContent();
-        texts.push(
-          content.items.map((item) => ("str" in item ? item.str + (item.hasEOL ? " " : "") : "")).join(""),
-        );
-      }
-      return texts;
-    })();
+    if (!this.handle) return Promise.resolve([]);
+    this.textCache ??= this.withDoc(async (doc) =>
+      Promise.all(
+        Array.from({ length: doc.numPages }, async (_, i) => {
+          const content = await (await doc.getPage(i + 1)).getTextContent();
+          return content.items
+            .map((item) => ("str" in item ? item.str + (item.hasEOL ? " " : "") : ""))
+            .join("");
+        }),
+      ),
+    );
     return this.textCache;
   }
 
   /** The document outline (bookmarks) with destinations resolved to pages. */
   async outline(): Promise<OutlineItem[]> {
-    const doc = this.doc;
-    if (!doc) return [];
-    const raw = await doc.getOutline();
-    if (!raw) return [];
-    type RawItem = (typeof raw)[number];
-    const resolve = async (item: RawItem): Promise<OutlineItem> => {
-      let page = -1;
-      let frac = 0;
-      try {
-        const dest = typeof item.dest === "string" ? await doc.getDestination(item.dest) : item.dest;
-        const ref = dest?.[0];
-        if (ref && typeof ref === "object") page = await doc.getPageIndex(ref);
-        else if (typeof ref === "number") page = ref;
-        // [ref, {name: "XYZ"}, left, top, zoom] — top is in PDF units from the bottom
-        const top = dest?.[3];
-        const height = this.pages[page]?.h;
-        if (typeof top === "number" && height) frac = Math.min(1, Math.max(0, 1 - top / height));
-      } catch {
-        page = -1;
-      }
-      return { title: item.title, page, frac, children: await Promise.all(item.items.map(resolve)) };
-    };
-    return Promise.all(raw.map(resolve));
+    if (!this.handle) return [];
+    return this.withDoc(async (doc) => {
+      const raw = await doc.getOutline();
+      if (!raw) return [];
+      type RawItem = (typeof raw)[number];
+      const resolve = async (item: RawItem): Promise<OutlineItem> => {
+        let page = -1;
+        let frac = 0;
+        try {
+          const dest = typeof item.dest === "string" ? await doc.getDestination(item.dest) : item.dest;
+          const ref = dest?.[0];
+          if (ref && typeof ref === "object") page = await doc.getPageIndex(ref);
+          else if (typeof ref === "number") page = ref;
+          // [ref, {name: "XYZ"}, left, top, zoom] — top is in PDF units from the bottom
+          const top = dest?.[3];
+          const height = this.pages[page]?.h;
+          if (typeof top === "number" && height) frac = Math.min(1, Math.max(0, 1 - top / height));
+        } catch {
+          page = -1;
+        }
+        return { title: item.title, page, frac, children: await Promise.all(item.items.map(resolve)) };
+      };
+      return Promise.all(raw.map(resolve));
+    });
   }
 
   /** Render a small preview of a page into a new canvas `cssWidth` px wide. */
   async thumbnail(index: number, cssWidth: number): Promise<HTMLCanvasElement> {
-    if (!this.doc) throw new Error("no document loaded");
-    const page = await this.doc.getPage(index + 1);
-    const base = page.getViewport({ scale: 1 });
-    const dpr = window.devicePixelRatio || 1;
-    const vp = page.getViewport({ scale: (cssWidth / base.width) * dpr });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.floor(vp.width);
-    canvas.height = Math.floor(vp.height);
-    await page.render({ canvas, viewport: vp }).promise;
-    return canvas;
+    return this.withDoc(async (doc) => {
+      const page = await doc.getPage(index + 1);
+      const base = page.getViewport({ scale: 1 });
+      const dpr = window.devicePixelRatio || 1;
+      const vp = page.getViewport({ scale: (cssWidth / base.width) * dpr });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(vp.width));
+      canvas.height = Math.max(1, Math.floor(vp.height));
+      await page.render({ canvas, viewport: vp }).promise;
+      return canvas;
+    });
   }
 
-  /**
-   * Render a page region as PNG (base64, no prefix): a sharp full-resolution
-   * image and a small preview (longest side ≤ {@link PREVIEW_SIZE} px) that is
-   * cheap to send to an agent.
-   */
   /**
    * Render a page region as PNG. `draw` paints on top of it in page points
    * (the result then also carries the region without the drawing).
@@ -515,44 +666,53 @@ export class Viewer {
     r: NRect,
     draw?: (ctx: CanvasRenderingContext2D) => void,
   ): Promise<{ image: string; preview: string; clean?: string }> {
-    if (!this.doc) throw new Error("no document loaded");
-    const page = await this.doc.getPage(pageIndex + 1);
-    const base = page.getViewport({ scale: 1 });
-    let s = Math.min(6, Math.max(2, 1400 / Math.max(1, r[2] * base.width)));
-    s = Math.min(s, 10000 / base.width, 10000 / base.height);
-    const vp = page.getViewport({ scale: s });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.ceil(r[2] * vp.width));
-    canvas.height = Math.max(1, Math.ceil(r[3] * vp.height));
-    await page.render({
-      canvas,
-      viewport: vp,
-      transform: [1, 0, 0, 1, -r[0] * vp.width, -r[1] * vp.height],
-    }).promise;
-    const toBase64 = (c: HTMLCanvasElement) => c.toDataURL("image/png").split(",")[1] ?? "";
-    let clean: string | undefined;
-    const ctx2d = draw && canvas.getContext("2d");
-    if (draw && ctx2d) {
-      clean = toBase64(canvas);
-      ctx2d.save();
-      ctx2d.translate(-r[0] * vp.width, -r[1] * vp.height);
-      ctx2d.scale(s, s);
-      draw(ctx2d);
-      ctx2d.restore();
-    }
-    const shrink = Math.min(1, PREVIEW_SIZE / Math.max(canvas.width, canvas.height));
-    let preview = canvas;
-    if (shrink < 1) {
-      preview = document.createElement("canvas");
-      preview.width = Math.max(1, Math.round(canvas.width * shrink));
-      preview.height = Math.max(1, Math.round(canvas.height * shrink));
-      const ctx = preview.getContext("2d");
-      if (ctx) {
-        ctx.imageSmoothingQuality = "high";
-        ctx.drawImage(canvas, 0, 0, preview.width, preview.height);
+    return this.withDoc(async (doc) => {
+      const page = await doc.getPage(pageIndex + 1);
+      const base = page.getViewport({ scale: 1 });
+      let s = Math.min(6, Math.max(2, 1400 / Math.max(1, r[2] * base.width)));
+      s = Math.min(s, 10000 / Math.max(1, base.width), 10000 / Math.max(1, base.height));
+      const vp = page.getViewport({ scale: s });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.ceil(r[2] * vp.width));
+      canvas.height = Math.max(1, Math.ceil(r[3] * vp.height));
+      await page.render({
+        canvas,
+        viewport: vp,
+        transform: [1, 0, 0, 1, -r[0] * vp.width, -r[1] * vp.height],
+      }).promise;
+      const toBase64 = (c: HTMLCanvasElement) => c.toDataURL("image/png").split(",")[1] ?? "";
+      let clean: string | undefined;
+      const ctx2d = draw && canvas.getContext("2d");
+      if (draw && ctx2d) {
+        clean = toBase64(canvas);
+        ctx2d.save();
+        ctx2d.translate(-r[0] * vp.width, -r[1] * vp.height);
+        ctx2d.scale(s, s);
+        draw(ctx2d);
+        ctx2d.restore();
       }
-    }
-    return { image: toBase64(canvas), preview: toBase64(preview), clean };
+      const shrink = Math.min(1, PREVIEW_SIZE / Math.max(canvas.width, canvas.height));
+      let preview = canvas;
+      if (shrink < 1) {
+        preview = document.createElement("canvas");
+        preview.width = Math.max(1, Math.round(canvas.width * shrink));
+        preview.height = Math.max(1, Math.round(canvas.height * shrink));
+        const ctx = preview.getContext("2d");
+        if (ctx) {
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(canvas, 0, 0, preview.width, preview.height);
+        }
+      }
+      const imageB64 = toBase64(canvas);
+      const previewB64 = preview === canvas ? imageB64 : toBase64(preview);
+      canvas.width = 0;
+      canvas.height = 0;
+      if (preview !== canvas) {
+        preview.width = 0;
+        preview.height = 0;
+      }
+      return { image: imageB64, preview: previewB64, clean };
+    });
   }
 }
 

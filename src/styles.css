@@ -584,6 +584,7 @@ body.mode-draw.shape-text .overlay {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
+  border: 0;
   border-radius: 9px 9px 9px 2px;
   background: var(--amber);
   color: #fff;
@@ -593,6 +594,14 @@ body.mode-draw.shape-text .overlay {
   text-align: center;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   mix-blend-mode: normal;
+}
+.mark .pin {
+  pointer-events: auto;
+  cursor: pointer;
+  transition: transform 0.12s;
+}
+.mark .pin:hover {
+  transform: scale(1.12);
 }
 .mark.resolved .pin {
   background: var(--green);
@@ -723,7 +732,7 @@ body:not(.has-doc) #dock {
   white-space: nowrap;
 }
 #page-input {
-  width: 30px;
+  width: 42px;
   height: 24px;
   text-align: right;
   border: 0;
@@ -764,6 +773,7 @@ body:not(.has-doc) #dock {
   border-radius: 10px;
   font-size: 12.5px;
   white-space: pre-wrap;
+  cursor: pointer;
   animation: toast-in 0.25s cubic-bezier(0.2, 0.9, 0.3, 1.2);
   transition:
     opacity 0.3s,
@@ -1201,11 +1211,21 @@ li.collapsed > .outline-row .outline-toggle svg {
   display: none;
   gap: 2px;
 }
-.card:hover .actions {
+.card:hover .actions,
+.card:focus-within .actions {
   display: flex;
 }
-.card:hover .st-label {
+.card:hover .st-label,
+.card:focus-within .st-label {
   display: none;
+}
+@media (hover: none) {
+  .card .actions {
+    display: flex;
+  }
+  .tab .tab-close {
+    opacity: 0.75;
+  }
 }
 .card blockquote {
   margin: 6px 0 0;
@@ -1581,11 +1601,14 @@ li.collapsed > .outline-row .outline-toggle svg {
   gap: 7px;
   font-size: 12.5px;
 }
-.ce-head svg {
+.ce-head > svg {
   color: var(--red);
 }
 .ce-head .muted {
   font-size: 12px;
+}
+#compile-error.collapsed pre {
+  display: none;
 }
 #compile-error pre {
   margin: 8px 0 0;
@@ -1603,6 +1626,104 @@ li.collapsed > .outline-row .outline-toggle svg {
 #compile-error:not(.hidden) ~ #toasts {
   top: auto;
   bottom: 80px;
+}
+
+/* loading pill while opening / compiling a .typ file */
+#loading-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  color: var(--text);
+  pointer-events: none;
+}
+#loading-pill.hidden {
+  display: none;
+}
+
+/* drag-and-drop overlay when a document is already open */
+#drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: none;
+  place-items: center;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  margin: 8px;
+  pointer-events: none;
+}
+body.drag-over.has-doc #drop-overlay {
+  display: grid;
+}
+.drop-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+.drop-card svg {
+  color: var(--accent);
+}
+
+/* context menu (tabs) */
+.ctx-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 210px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.ctx-item:hover:not(:disabled),
+.ctx-item:focus-visible:not(:disabled) {
+  background: var(--surface-3);
+  outline: none;
+}
+.ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ctx-item.danger:not(:disabled) {
+  color: var(--red);
+}
+.ctx-item kbd {
+  font-size: 11px;
+  color: var(--muted);
+}
+.ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
 }
 
 /* composer mode switch */
