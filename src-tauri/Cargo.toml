@@ -6,7 +6,7 @@ authors = ["Thomas Oberbichler"]
 license = "ISC"
 # repository = "https://github.com/<owner>/pdfnotator"  # set before publishing
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 
 [lib]
 name = "pdfnotator_lib"
