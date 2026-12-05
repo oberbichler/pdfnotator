@@ -48,7 +48,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - uses: typst-community/setup-typst@v4
+      - uses: typst-community/setup-typst@v5
       - uses: actions/setup-node@v7
         with:
           node-version: 22
