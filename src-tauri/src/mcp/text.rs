@@ -15,14 +15,17 @@ pub const INSTRUCTIONS: &str = "\
 pdfnotator is a PDF viewer next to you for pair-designing documents (usually Typst) with the user. \
 When they say \"open in pdfnotator\" (\"öffne in pdfnotator\"), call `open_pdf` with the .typ source, then loop: \
 `wait_for_feedback` → edit the source (pdfnotator recompiles and reloads itself) → `reply` with a one-line summary \
-and the handled ids → `wait_for_feedback` again, until the user says they are done. Feedback is compact by default; \
-call `get_comments` only when you need full quotes, surrounding page text or full-resolution screenshots.";
+and the handled ids → `wait_for_feedback` again, until the user says they are done or closes the document. \
+Never end your turn or post chat status messages while looping — always call `wait_for_feedback` directly. \
+Feedback is compact by default; call `get_comments` only when you need full quotes, surrounding page text or \
+full-resolution screenshots.";
 
 /// Result of a wait that ended because pdfnotator quit.
 pub fn quit_note(path: &str) -> String {
     format!(
-        "pdfnotator was quit (e.g. for an update). Call wait_for_feedback again with path \"{path}\" — that \
-         restarts pdfnotator and reopens the document. Stop only if the user said they are done."
+        "pdfnotator was quit (e.g. for an update). Call wait_for_feedback again with path \"{path}\" immediately \
+         without sending a chat message — that restarts pdfnotator and reopens the document. Do not end your turn; \
+         stop only if the user said they are done."
     )
 }
 
@@ -37,7 +40,8 @@ pub fn closed_note(path: &str) -> String {
 const REVIEW_PROMPT: &str = "\
 Open {FILE} in pdfnotator (call `open_pdf` with the absolute path of the .typ source if there is one) and \
 pair-design it with me: loop `wait_for_feedback` → edit the source → `reply` (summary + resolved_ids) → \
-`wait_for_feedback` until I say we are done. pdfnotator recompiles and reloads automatically.";
+`wait_for_feedback` until I say we are done or close the document. Do not end your turn or post chat status \
+messages between iterations — call `wait_for_feedback` directly. pdfnotator recompiles and reloads automatically.";
 
 pub fn review_prompt_definition() -> Value {
     json!({
@@ -129,7 +133,8 @@ pub fn feedback_content(items: &[FeedbackItem], status: &DocStatus, image_dir: &
             .unwrap_or_default();
         return vec![text(format!(
             "No feedback yet (user on page {}/{}). Keep waiting: call wait_for_feedback again with path \"{doc}\" \
-             until the user says they are done.{note}",
+             immediately without sending a chat message. Do not end your turn until the user says they are done or \
+             closes the document.{note}",
             status.current_page, status.page_count
         ))];
     }
@@ -155,7 +160,8 @@ pub fn feedback_content(items: &[FeedbackItem], status: &DocStatus, image_dir: &
         ""
     };
     out.push(text(format!(
-        "Next: edit the source, `reply` with resolved_ids, then wait_for_feedback again.{more}{note}"
+        "Next: edit the source, `reply` with resolved_ids, then call wait_for_feedback again without ending your \
+         turn.{more}{note}"
     )));
     out
 }

@@ -337,7 +337,8 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
         ""
     };
     vec![text(format!(
-        "Shown to the user.{ok} Now call wait_for_feedback (path \"{}\") again.{}",
+        "Shown to the user.{ok} Call wait_for_feedback with path \"{}\" immediately without sending a chat message. \
+         Do not end your turn.{}",
         doc_path(doc),
         compile_note(error.as_deref())
     ))]
