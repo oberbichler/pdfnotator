@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-06
+
+### Fixed
+
+- Restored full native Retina sharpness on wide desktop windows and high zoom levels: raised the desktop canvas
+  pixel ceiling to 100 MP (keeping the 16.7 MP cap for remote iPad Safari only), aligned canvas backing-store
+  dimensions 1:1 with CSS page pixels, and re-rendered automatically when moving windows across displays with
+  different DPI.
+- Added consistent "do not end your turn / call `wait_for_feedback` directly without chat messages" instructions
+  to `reply`, empty `wait_for_feedback` timeouts, `quit_note`, and server instructions so Copilot CLI autopilot
+  sessions don't burn through `--max-autopilot-continues` between feedback rounds.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added

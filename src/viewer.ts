@@ -9,6 +9,7 @@
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import * as pdfjs from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { isDesktop } from "./backend";
 import type { NRect } from "./lib/geometry";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -63,8 +64,13 @@ export const MAX_SCALE = 6;
 export const PREVIEW_SIZE = 640;
 /** Re-render this long after the last pinch step (canvases are CSS-stretched meanwhile). */
 const ZOOM_RENDER_DELAY = 140;
-/** Cap canvas backing store per page (~64 MiB RGBA) to prevent Retina/iPad WebKit OOM at high zoom. */
-const MAX_CANVAS_PIXELS = 16_777_216;
+/**
+ * Canvas backing-store caps: iPad/iOS Safari blanks canvases above 16.7 MP,
+ * while desktop keeps full native Retina sharpness up to MAX_SCALE (6x on A4 ≈ 72 MP).
+ */
+const MAX_CANVAS_PIXELS_DESKTOP = 100_000_000;
+const MAX_CANVAS_PIXELS_REMOTE = 16_777_216;
+const MAX_CANVAS_DIM = 16_384;
 /** Maximum off-screen rendered pages kept in memory before LRU eviction. */
 const MAX_RESIDENT_PAGES = 16;
 /** Maximum concurrent pdf.js page renders. */
@@ -148,6 +154,21 @@ export class Viewer {
       }, 60);
     });
     this.resizeObserver.observe(scrollEl);
+    this.watchDpr();
+  }
+
+  /** Re-render visible pages when the window moves between displays with different DPR. */
+  private watchDpr(): void {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const dpr = window.devicePixelRatio || 1;
+    window.matchMedia(`(resolution: ${dpr}dppx)`).addEventListener(
+      "change",
+      () => {
+        if (this.doc) this.scheduleRender();
+        this.watchDpr();
+      },
+      { once: true },
+    );
   }
 
   /** Borrow the active document so a concurrent reload won't destroy it mid-operation. */
@@ -505,7 +526,8 @@ export class Viewer {
     const h = this.handle;
     if (!h) return;
     const scale = this.scale;
-    const key = `${this.docKey}@${scale}`;
+    const rawDpr = window.devicePixelRatio || 1;
+    const key = `${this.docKey}@${scale}@${rawDpr}`;
     if (pv.renderedKey === key || pv.renderingKey === key) return;
     pv.renderingKey = key;
     pv.lastTouched = ++this.touchSeq;
@@ -516,17 +538,21 @@ export class Viewer {
         const page = await doc.getPage(pv.index + 1);
         if (pv.renderingKey !== key) return;
         const vp = page.getViewport({ scale });
-        const rawDpr = window.devicePixelRatio || 1;
-        const pixelArea = Math.max(1, vp.width * vp.height);
-        const maxDpr = Math.sqrt(MAX_CANVAS_PIXELS / pixelArea);
-        const dpr = Math.max(0.5, Math.min(rawDpr, maxDpr));
+        const maxPixels = isDesktop ? MAX_CANVAS_PIXELS_DESKTOP : MAX_CANVAS_PIXELS_REMOTE;
+        const cssW = Math.max(1, Math.floor(pv.w * scale));
+        const cssH = Math.max(1, Math.floor(pv.h * scale));
+        const maxDprByArea = Math.sqrt(maxPixels / (cssW * cssH));
+        const maxDprByDim = Math.min(MAX_CANVAS_DIM / cssW, MAX_CANVAS_DIM / cssH);
+        const dpr = Math.max(0.5, Math.min(rawDpr, maxDprByArea, maxDprByDim));
         const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.floor(vp.width * dpr));
-        canvas.height = Math.max(1, Math.floor(vp.height * dpr));
+        canvas.width = Math.max(1, Math.round(cssW * dpr));
+        canvas.height = Math.max(1, Math.round(cssH * dpr));
+        const scaleX = canvas.width / vp.width;
+        const scaleY = canvas.height / vp.height;
         const task = page.render({
           canvas,
           viewport: vp,
-          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+          transform: scaleX !== 1 || scaleY !== 1 ? [scaleX, 0, 0, scaleY, 0, 0] : undefined,
         });
         pv.task = task;
         await task.promise;
