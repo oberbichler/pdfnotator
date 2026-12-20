@@ -33,6 +33,7 @@ import { hydrateIcons } from "./ui/icons";
 import { initKeyboard } from "./ui/keyboard";
 import { initLanguagePicker, initLocale } from "./ui/language";
 import { initMarks, renderMarks } from "./ui/marks";
+import { attachMeasureTool, initMeasureTool } from "./ui/measure-tool";
 import { initNavigator } from "./ui/navigator";
 import { initResize } from "./ui/resize";
 import { initSearch } from "./ui/search";
@@ -82,6 +83,7 @@ const viewer = new Viewer(viewerScroll, byId("pages"), {
   onPageCreated: (pv) => {
     attachAreaTool(viewer, pv);
     attachSketchTool(pv);
+    attachMeasureTool(pv);
   },
   onScaleChange: showScale,
   onTextLayer: (pv) => search.onTextLayer(pv),
@@ -118,6 +120,7 @@ initComposer({ afterClose: () => viewer.flushTextSwap() });
 initSelection(viewer);
 initMarks(viewer);
 initSketchTool(viewer);
+initMeasureTool(viewer);
 initThread(viewer);
 initSidebar();
 initResize();

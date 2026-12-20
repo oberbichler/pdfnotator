@@ -61,6 +61,14 @@
             <button data-tool="text" class="active" aria-pressed="true" data-i18n-title="tool.text" data-i18n-aria-label="tool.text" data-shortcut="T"><i data-icon="text"></i></button>
             <button data-tool="area" aria-pressed="false" data-i18n-title="tool.area" data-i18n-aria-label="tool.area" data-shortcut="R"><i data-icon="area"></i></button>
             <button data-tool="draw" aria-pressed="false" data-i18n-title="tool.draw" data-i18n-aria-label="tool.draw" data-shortcut="D"><i data-icon="draw"></i></button>
+            <button data-tool="measure" aria-pressed="false" data-i18n-title="tool.measure" data-i18n-aria-label="tool.measure" data-shortcut="L"><i data-icon="measure"></i></button>
+          </div>
+          <div class="seg" id="measures" role="group">
+            <button data-measure="length" class="active" aria-pressed="true" data-i18n-title="measure.length" data-i18n-aria-label="measure.length" data-shortcut="⇥"><i data-icon="measureLength"></i></button>
+            <button data-measure="area" aria-pressed="false" data-i18n-title="measure.area" data-i18n-aria-label="measure.area" data-shortcut="⇥"><i data-icon="measureArea"></i></button>
+            <button data-measure="angle" aria-pressed="false" data-i18n-title="measure.angle" data-i18n-aria-label="measure.angle" data-shortcut="⇥"><i data-icon="measureAngle"></i></button>
+            <button id="measure-scale" class="text-btn" data-i18n-title="measure.scale" data-i18n-aria-label="measure.scale">1:1 · mm</button>
+            <button id="measure-undo" disabled data-i18n-title="sketch.undo" data-i18n-aria-label="sketch.undo" data-shortcut="Mod+Z"><i data-icon="undo"></i></button>
           </div>
           <div class="seg" id="shapes" role="group">
             <button data-shape="pen" class="active" aria-pressed="true" data-i18n-title="shape.pen" data-i18n-aria-label="shape.pen" data-shortcut="⇥"><i data-icon="shapePen"></i></button>
@@ -129,6 +137,7 @@
             <div class="hint-row"><i data-icon="text"></i><span data-i18n="hint.text"></span><kbd>T</kbd></div>
             <div class="hint-row"><i data-icon="area"></i><span data-i18n="hint.area"></span><kbd>R</kbd></div>
             <div class="hint-row"><i data-icon="draw"></i><span data-i18n="hint.draw"></span><kbd>D</kbd></div>
+            <div class="hint-row"><i data-icon="measure"></i><span data-i18n="hint.measure"></span><kbd>L</kbd></div>
             <div class="hint-row"><i data-icon="trash"></i><span data-i18n="hint.delete"></span><kbd>⌫</kbd></div>
             <p data-i18n="hint.body"></p>
           </div>

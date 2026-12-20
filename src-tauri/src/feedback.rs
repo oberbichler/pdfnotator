@@ -94,6 +94,9 @@ pub struct FeedbackItem {
     /// Sketch drawn on the page (area comments); `image` shows it, `clean` the region without it.
     #[serde(default)]
     pub shapes: Vec<FeedbackShape>,
+    /// Measurements taken with the measure tool, one line each (the first names the scale).
+    #[serde(default)]
+    pub measurements: Vec<String>,
     /// Full-resolution PNG of a sketch's region without the sketch.
     #[serde(default)]
     pub clean: Option<String>,
@@ -323,6 +326,7 @@ pub(crate) fn item(id: &str) -> FeedbackItem {
         context: None,
         area_text: None,
         shapes: Vec::new(),
+        measurements: Vec::new(),
         clean: None,
     }
 }

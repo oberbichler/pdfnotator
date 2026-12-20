@@ -5,6 +5,20 @@ import type { Viewer } from "../viewer";
 import { closeComposer, isComposerOpen } from "./composer";
 import { setTool, zoomIn, zoomOut } from "./dock";
 import { isEditing } from "./dom";
+import {
+  cancelCalibration,
+  cancelMeasure,
+  canUndoMeasure,
+  clearMeasures,
+  commentMeasures,
+  cycleMeasureType,
+  finishMeasure,
+  hasMeasures,
+  isCalibrating,
+  isMeasuring,
+  isPopoverOpen,
+  undoMeasure,
+} from "./measure-tool";
 import { isMenuOpen } from "./menu";
 import { toggleNavigator } from "./navigator";
 import { closeSearch, isSearchOpen, openSearch, step } from "./search";
@@ -58,6 +72,7 @@ function modifierShortcut(e: KeyboardEvent, viewer: Viewer, openFile: () => void
       return () => void sendDrafts();
     case "z":
       if (isEditing(e.target)) return undefined;
+      if (state.tool === "measure") return !e.shiftKey && canUndoMeasure() ? undoMeasure : undefined;
       if (e.shiftKey) return canRedo() ? redoShape : undefined;
       return canUndo() ? undoShape : undefined;
     default:
@@ -85,6 +100,48 @@ function drawKey(e: KeyboardEvent): boolean {
   return false;
 }
 
+/**
+ * Keys of the measure tool: ⇥ switches length / area / angle, ↵ finishes,
+ * Esc cancels the measurement being drawn (then discards all), ⌫ takes back
+ * a point; with measurements on the page, typing opens the comment box.
+ */
+function measureKey(e: KeyboardEvent): boolean {
+  if (isPopoverOpen()) return false;
+  if (e.key === "Tab") {
+    cycleMeasureType(e.shiftKey ? -1 : 1);
+    return true;
+  }
+  if (isComposerOpen()) return false;
+  if (e.key === "Escape") {
+    if (isCalibrating()) cancelCalibration();
+    else if (isMeasuring()) cancelMeasure();
+    else if (hasMeasures()) clearMeasures();
+    else return false;
+    return true;
+  }
+  if (e.key === "Backspace" || e.key === "Delete") {
+    if (!canUndoMeasure()) return false;
+    undoMeasure();
+    return true;
+  }
+  if (e.key === "Enter") {
+    // while calibrating, ↵ only finishes the line – never comments
+    if (isCalibrating()) {
+      if (isMeasuring()) finishMeasure();
+      return true;
+    }
+    if (isMeasuring()) {
+      finishMeasure();
+      return true;
+    }
+    return commentMeasures();
+  }
+  if (e.key.length !== 1 || e.key === " " || isCalibrating()) return false;
+  // typing finishes the measurement being drawn and comments on all of them
+  if (isMeasuring()) finishMeasure();
+  return hasMeasures() && commentMeasures(e.key);
+}
+
 export function initKeyboard(viewer: Viewer, openFile: () => void): void {
   document.addEventListener("keydown", (e) => {
     // WebKit interprets Backspace inside <select> as browser Back navigation
@@ -110,6 +167,10 @@ export function initKeyboard(viewer: Viewer, openFile: () => void): void {
 
     const key = e.key.toLowerCase();
     if (state.tool === "draw" && drawKey(e)) {
+      e.preventDefault();
+      return;
+    }
+    if (state.tool === "measure" && measureKey(e)) {
       e.preventDefault();
       return;
     }
@@ -143,6 +204,9 @@ export function initKeyboard(viewer: Viewer, openFile: () => void): void {
         break;
       case "d":
         setTool(state.tool === "draw" ? "text" : "draw");
+        break;
+      case "l":
+        setTool(state.tool === "measure" ? "text" : "measure");
         break;
       case "t":
         setTool("text");

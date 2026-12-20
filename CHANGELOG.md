@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Measure tool (`L`): lengths (polylines), areas and angles, with a loupe at the pointer and Shift to snap to 15°.
+  Results use the document's scale – typed as a ratio (`1:100`) with a unit, or calibrated from a line of known
+  length – remembered per file. Typing sends the measurements as a comment: the agent gets a screenshot with them
+  drawn in plus one line per measurement (value, scale, paper size, position and nearby text).
+
 ## [0.9.1] - 2026-12-06
 
 ### Fixed

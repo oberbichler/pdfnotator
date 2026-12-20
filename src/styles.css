@@ -15,6 +15,8 @@
   --accent-ring: rgba(79, 70, 229, 0.35);
   --amber: #f59e0b;
   --sketch: #e11d48;
+  --measure: #2563eb;
+  --measure-soft: rgba(37, 99, 235, 0.12);
   --amber-soft: rgba(245, 158, 11, 0.28);
   --green: #16a34a;
   --green-soft: rgba(22, 163, 74, 0.12);
@@ -453,19 +455,25 @@ main {
   pointer-events: none;
 }
 body.mode-area .overlay,
-body.mode-draw .overlay {
+body.mode-draw .overlay,
+body.mode-measure .overlay {
   pointer-events: auto;
   cursor: crosshair;
 }
 body.mode-area .textLayer,
-body.mode-draw .textLayer {
+body.mode-draw .textLayer,
+body.mode-measure .textLayer {
   pointer-events: none;
 }
 body:not(.mode-draw) #shapes,
 body:not(.mode-draw) #sketch-history {
   display: none;
 }
-#sketch-history button:disabled {
+body:not(.mode-measure) #measures {
+  display: none;
+}
+#sketch-history button:disabled,
+#measure-undo:disabled {
   opacity: 0.35;
   cursor: default;
 }
@@ -544,6 +552,168 @@ body.mode-draw.shape-text .overlay {
 }
 .sketch-hint[hidden] {
   display: none;
+}
+
+/* measurements */
+.measure-layer,
+.mark.measure-strokes {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: 0;
+}
+.measure-layer svg,
+.mark.measure-strokes svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  fill: none;
+  stroke: var(--measure);
+  stroke-width: 1.5px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.measure-layer path,
+.mark.measure-strokes path {
+  vector-effect: non-scaling-stroke;
+}
+.measure-layer path.m-area,
+.mark.measure-strokes path.m-area {
+  fill: var(--measure-soft);
+}
+.measure-label {
+  position: absolute;
+  transform: translate(6px, calc(-100% - 4px));
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--measure);
+  color: #fff;
+  font:
+    600 11px / 16px -apple-system,
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+.measure-label.m-area {
+  transform: translate(-50%, -50%);
+}
+.measure-label.m-angle {
+  transform: translate(8px, 4px);
+}
+.measure-label.live {
+  opacity: 0.85;
+}
+.measure-close {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border: 2px solid var(--measure);
+  border-radius: 50%;
+  background: #fff;
+}
+.measure-hint {
+  background: var(--measure);
+  /* never in the way of the next click – typing comments; with a pen, tap it */
+  pointer-events: none;
+}
+body.pen .measure-hint:not(.passive) {
+  pointer-events: auto;
+}
+.measure-hint.passive {
+  opacity: 0.9;
+}
+.mark.measure-strokes.resolved {
+  opacity: 0.25;
+  filter: grayscale(1);
+}
+.mark.measure-strokes.focus {
+  box-shadow: none;
+  background: none;
+  filter: drop-shadow(0 0 3px var(--accent));
+}
+body.calibrating .overlay {
+  cursor: crosshair;
+}
+#measure-scale {
+  width: auto;
+  min-width: 0;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.measure-loupe {
+  position: fixed;
+  z-index: 55;
+  width: 132px;
+  height: 132px;
+  border: 2px solid var(--measure);
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+.measure-loupe[hidden] {
+  display: none;
+}
+.measure-pop {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 260px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  backdrop-filter: none;
+}
+.measure-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.measure-row label {
+  flex: 1;
+  color: var(--muted);
+  font-size: 12px;
+}
+.measure-row input {
+  width: 90px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.measure-row input.invalid {
+  border-color: var(--red, #dc2626);
+}
+.measure-row select {
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+.measure-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.measure-actions .spacer {
+  flex: 1;
 }
 
 /* marks */

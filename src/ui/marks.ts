@@ -4,10 +4,12 @@
  */
 import { displayNumber } from "../lib/comments";
 import type { NRect } from "../lib/geometry";
+import { measureBounds, PAPER_SCALE } from "../lib/measure";
 import { shapeBounds } from "../lib/sketch";
 import { activeDoc, type State, selectComment, subscribe } from "../store";
 import type { Viewer } from "../viewer";
 import { h } from "./dom";
+import { measureLayer } from "./measure-tool";
 import { toggleSidebar } from "./sidebar";
 import { sketchSvg } from "./sketch-tool";
 import { scrollCardIntoView } from "./thread";
@@ -42,7 +44,7 @@ function marksSignature(viewer: Viewer, s: State): string {
   if (!doc) return `none|${viewer.version}`;
   const visible = doc.comments
     .filter((c) => c.status !== "resolved" || c.id === doc.selectedId)
-    .map((c) => `${c.id}:${c.status}:${c.page}:${c.sketch?.length ?? 0}`)
+    .map((c) => `${c.id}:${c.status}:${c.page}:${c.sketch?.length ?? 0}:${c.measures?.length ?? 0}`)
     .join(",");
   return `${doc.id}|${viewer.version}|${viewer.pages.length}|${doc.selectedId ?? ""}|${visible}`;
 }
@@ -59,6 +61,23 @@ export function renderMarks(viewer: Viewer, s: State, force = false): void {
     if (c.status === "resolved" && c.id !== doc?.selectedId) continue;
     const pv = viewer.pages[c.page - 1];
     if (!pv) continue;
+    if (c.measures && c.rect) {
+      const layer = measureLayer(
+        c.measures,
+        { w: pv.w, h: pv.h },
+        c.measureScale ?? PAPER_SCALE,
+        `mark measure-strokes ${c.status}`,
+      );
+      layer.classList.toggle("selected", c.id === doc?.selectedId);
+      layer.dataset.id = c.id;
+      const [px, py] = measureBounds(c.measures);
+      const box = h("div", `mark sketch ${c.status}`);
+      box.dataset.id = c.id;
+      placeRect(box, [px, py, 0, 0]);
+      box.append(makePin(c.id));
+      pv.overlay.append(layer, box);
+      continue;
+    }
     if (c.sketch && c.rect) {
       // the strokes themselves, plus an invisible box carrying the pin
       const strokes = sketchSvg(c.sketch, { w: pv.w, h: pv.h }, `mark sketch-strokes ${c.status}`);

@@ -47,6 +47,7 @@ describe("comments", () => {
       areaText: null,
       context: null,
       shapes: [],
+      measurements: [],
       clean: null,
     });
   });

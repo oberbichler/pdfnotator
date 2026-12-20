@@ -1,6 +1,7 @@
 /** Comment model and the rules that turn user input into agent instructions. */
 import { t } from "../i18n";
 import type { NRect } from "./geometry";
+import type { Measure, Scale } from "./measure";
 import type { Shape, ShapePayload } from "./sketch";
 
 export type CommentKind = "text" | "area" | "general";
@@ -30,6 +31,11 @@ export interface Comment {
   sketch?: Shape[];
   /** The sketch described for the agent. */
   sketchInfo?: ShapePayload[];
+  /** Measurements taken on the page (area comments only), with the scale they were shown in. */
+  measures?: Measure[];
+  measureScale?: Scale;
+  /** The measurements described for the agent. */
+  measureInfo?: string[];
   /** Full-resolution screenshot of a sketch's region without the sketch. */
   clean?: string;
   status: CommentStatus;
@@ -68,6 +74,7 @@ export interface FeedbackPayload {
   areaText: string | null;
   context: string | null;
   shapes: ShapePayload[];
+  measurements: string[];
   clean: string | null;
 }
 
@@ -84,6 +91,7 @@ export function toPayload(c: Comment): FeedbackPayload {
     areaText: c.areaText ?? null,
     context: c.context ?? null,
     shapes: c.sketchInfo ?? [],
+    measurements: c.measureInfo ?? [],
     clean: c.clean ?? null,
   };
 }

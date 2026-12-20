@@ -56,6 +56,9 @@
 Select text and start typing – the comment box opens right away (`⇥` switches to **Replace** or **Delete**).
 Press `R` and drag → screenshot comment.
 Press `D` and draw on the page (`⇥`: freehand, arrow, rectangle, text note), then just start typing → sketch comment.
+Press `L` to measure lengths, areas and angles (`⇥` switches; Shift snaps to 15°). A loupe at the pointer helps
+you hit the exact spot. Set the drawing's scale in the dock – type a ratio like `1:100` or calibrate it from a
+line of known length; it is remembered per file. Start typing to send the measurements to the agent.
 
 Annotate with a pen on an iPad or other tablet: agent menu → **Connect tablet**, scan the QR code. The tablet's
 browser shows the open tabs; the pen draws, fingers scroll. Both devices must be on the same network.
@@ -63,17 +66,18 @@ The agent picks your comments up, edits the `.typ`, and the PDF updates by itsel
 Several agents can work on several documents at once – each gets its own tab, and the status chip shows who is
 listening (e.g. “GitHub Copilot CLI listening”).
 
-| Key          | Action                          |
-| ------------ | ------------------------------- |
-| Select text  | Comment (`⇥`: replace · delete) |
-| `V`          | Select only, no comment         |
-| `R`          | Area screenshot                 |
-| `D`          | Draw, then type (`⇥`: shape)    |
-| `/`          | Message to the agent            |
-| `⌘F`         | Find in document                |
-| `⌥⌘S`        | Pages & outline sidebar         |
-| `⌘1…9` `⌘W`  | Switch / close tabs             |
-| Pinch / `⌘0` | Zoom / fit width                |
+| Key          | Action                               |
+| ------------ | ------------------------------------ |
+| Select text  | Comment (`⇥`: replace · delete)      |
+| `V`          | Select only, no comment              |
+| `R`          | Area screenshot                      |
+| `D`          | Draw, then type (`⇥`: shape)         |
+| `L`          | Measure (`⇥`: length · area · angle) |
+| `/`          | Message to the agent                 |
+| `⌘F`         | Find in document                     |
+| `⌥⌘S`        | Pages & outline sidebar              |
+| `⌘1…9` `⌘W`  | Switch / close tabs                  |
+| Pinch / `⌘0` | Zoom / fit width                     |
 
 ## How the agent waits
 
