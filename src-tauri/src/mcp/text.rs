@@ -174,6 +174,32 @@ pub fn details_content(items: &[FeedbackItem], image_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Append the sketch and the measurements of an area comment; true if something was shortened.
+fn write_drawings(s: &mut String, item: &FeedbackItem, full: bool) -> bool {
+    let mut cut = false;
+    if !item.shapes.is_empty() {
+        let _ = writeln!(
+            s,
+            "Sketch (drawn in red on the screenshot; notes are typed by the user; mm from the page's top-left corner):"
+        );
+        for shape in &item.shapes {
+            let (line, c) = describe_shape(shape, full);
+            cut |= c;
+            let _ = writeln!(s, "- {line}");
+        }
+    }
+    if let Some((scale, lines)) = item.measurements.split_first() {
+        let _ = writeln!(
+            s,
+            "Measurements (drawn in blue on the screenshot; {scale}; mm positions from the page's top-left corner):"
+        );
+        for line in lines {
+            let _ = writeln!(s, "- {line}");
+        }
+    }
+    cut
+}
+
 /// Content blocks for one comment and whether something was left out.
 fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Value>, bool) {
     let full = detail == Detail::Full;
@@ -181,6 +207,9 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
     let mut s = String::new();
     let _ = match item.kind {
         FeedbackKind::Text => writeln!(s, "## [{}] page {} · text", item.id, item.page),
+        FeedbackKind::Area if !item.measurements.is_empty() => {
+            writeln!(s, "## [{}] page {} · measurement", item.id, item.page)
+        }
         FeedbackKind::Area if !item.shapes.is_empty() => {
             writeln!(s, "## [{}] page {} · sketch", item.id, item.page)
         }
@@ -210,17 +239,7 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
         cut |= c;
         let _ = writeln!(s, "Text in area: \"{t}\"");
     }
-    if !item.shapes.is_empty() {
-        let _ = writeln!(
-            s,
-            "Sketch (drawn in red on the screenshot; notes are typed by the user; mm from the page's top-left corner):"
-        );
-        for shape in &item.shapes {
-            let (line, c) = describe_shape(shape, full);
-            cut |= c;
-            let _ = writeln!(s, "- {line}");
-        }
-    }
+    cut |= write_drawings(&mut s, item, full);
     if let Some([x, y, w, h]) = item.rect.filter(|_| full) {
         let _ = writeln!(
             s,
@@ -253,7 +272,12 @@ fn render_item(item: &FeedbackItem, detail: Detail, image_dir: &Path) -> (Vec<Va
             .as_deref()
             .and_then(|png| save_png(png, &format!("{}-clean", item.id), image_dir, !full))
         {
-            let _ = writeln!(s, "Without the sketch: {}", file.display());
+            let what = if item.measurements.is_empty() {
+                "sketch"
+            } else {
+                "measurements"
+            };
+            let _ = writeln!(s, "Without the {what}: {}", file.display());
         }
         cut |= !full && item.clean.is_some();
         blocks.push(text(s));
@@ -405,6 +429,30 @@ mod tests {
         let full = joined(&details_content(&[it], Path::new("/tmp")));
         assert!(full.matches("word").count() >= 300);
         assert!(full.contains("Page text around it: \"before word word after\""));
+    }
+
+    #[test]
+    fn measurements_are_listed_with_their_scale() {
+        let mut it = item("c4");
+        it.kind = FeedbackKind::Area;
+        it.page = 2;
+        it.comment = "should be 4 m".into();
+        it.measurements = vec![
+            "scale 1:100, values in m".into(),
+            "length 4.2 m, from (10, 20) to (52, 20) mm".into(),
+        ];
+        let out = joined(&feedback_content(&[it], &status(), Path::new("/tmp")));
+        assert!(out.contains("## [c4] page 2 · measurement"));
+        assert!(out.contains("Measurements (drawn in blue on the screenshot; scale 1:100, values in m;"));
+        assert!(out.contains("- length 4.2 m, from (10, 20) to (52, 20) mm"));
+        assert!(out.contains("should be 4 m"));
+    }
+
+    #[test]
+    fn measurements_deserialize_from_the_viewer() {
+        let json = r#"{"id":"c1","kind":"area","page":1,"comment":"x","measurements":["scale 1:1, values in mm","angle 90° at (0, 0) mm"]}"#;
+        let it: FeedbackItem = serde_json::from_str(json).unwrap();
+        assert_eq!(it.measurements.len(), 2);
     }
 
     #[test]

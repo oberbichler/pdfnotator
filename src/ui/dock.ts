@@ -2,6 +2,7 @@
 import { type Tool, update } from "../store";
 import type { Viewer } from "../viewer";
 import { byId } from "./dom";
+import { clearMeasures, closePopover } from "./measure-tool";
 import { clearSketch } from "./sketch-tool";
 
 const ZOOM_STEP = 1.15;
@@ -10,7 +11,12 @@ export function setTool(tool: Tool): void {
   update((s) => (s.tool = tool));
   document.body.classList.toggle("mode-area", tool === "area");
   document.body.classList.toggle("mode-draw", tool === "draw");
+  document.body.classList.toggle("mode-measure", tool === "measure");
   if (tool !== "draw") clearSketch();
+  if (tool !== "measure") {
+    clearMeasures();
+    closePopover();
+  }
   for (const b of document.querySelectorAll<HTMLButtonElement>("#tools button")) {
     const active = b.dataset.tool === tool;
     b.classList.toggle("active", active);

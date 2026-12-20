@@ -7,12 +7,14 @@
  * view; the server-side status of each document is merged in from `status`
  * events.
  */
+
 import type { DocStatus, ServerStatus } from "./backend";
 import type { AgentMessage, Comment, CommentStatus } from "./lib/comments";
+import type { MeasureType } from "./lib/measure";
 import type { ShapeType } from "./lib/sketch";
 import type { ViewState } from "./viewer";
 
-export type Tool = "select" | "text" | "area" | "draw";
+export type Tool = "select" | "text" | "area" | "draw" | "measure";
 export type NavTab = "pages" | "outline";
 
 export interface DocState extends DocStatus {
@@ -36,6 +38,8 @@ export interface State {
   tool: Tool;
   /** Shape drawn by the draw tool. */
   shape: ShapeType;
+  /** What the measure tool measures. */
+  measure: MeasureType;
   navOpen: boolean;
   navTab: NavTab;
 }
@@ -49,6 +53,7 @@ export const state: State = {
   live: true,
   tool: "text",
   shape: "pen",
+  measure: "length",
   navOpen: false,
   navTab: "pages",
 };
