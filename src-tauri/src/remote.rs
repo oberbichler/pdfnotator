@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -298,12 +298,17 @@ async fn events(
     Sse::new(ReceiverStream::new(out)).keep_alive(KeepAlive::default())
 }
 
-async fn pdf(State(st): State<AppState>, Path(doc): Path<DocId>) -> Response {
-    let Some(path) = st.session.document(doc).and_then(|d| d.pdf()) else {
+#[derive(Debug, serde::Deserialize)]
+struct PdfQuery {
+    v: Option<u64>,
+}
+
+async fn pdf(State(st): State<AppState>, Path(doc): Path<DocId>, Query(q): Query<PdfQuery>) -> Response {
+    let Some(doc) = st.session.document(doc) else {
         return (StatusCode::NOT_FOUND, "document is not open").into_response();
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
+    match tokio::task::spawn_blocking(move || doc.pdf_bytes(q.v)).await {
+        Ok(Ok(bytes)) => (
             [
                 (header::CONTENT_TYPE, "application/pdf"),
                 (header::CACHE_CONTROL, "no-store"),
@@ -311,6 +316,7 @@ async fn pdf(State(st): State<AppState>, Path(doc): Path<DocId>) -> Response {
             bytes,
         )
             .into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

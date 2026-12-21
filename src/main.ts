@@ -139,13 +139,16 @@ let loadGeneration = 0;
 async function loadDocument(id: number, isReload: boolean, targetVersion?: number): Promise<void> {
   const generation = ++loadGeneration;
   for (let attempt = 1; attempt <= MAX_LOAD_ATTEMPTS; attempt++) {
+    // the backend returns exactly this version of a compiled document; a retry
+    // takes the newest one (an old version may have been dropped meanwhile)
+    const version = attempt === 1 ? (targetVersion ?? docById(id)?.version) : docById(id)?.version;
     try {
-      const data = await backend.readPdf(id);
+      const data = await backend.readPdf(id, version);
       if (generation !== loadGeneration || shownDoc !== id) return;
       await viewer.load(data, isReload, isReload ? null : docById(id)?.view);
       if (generation !== loadGeneration || shownDoc !== id) return;
       loadedDocId = id;
-      loadedVersion = targetVersion ?? docById(id)?.version ?? loadedVersion;
+      loadedVersion = version ?? loadedVersion;
       document.body.classList.add("has-doc");
       renderMarks(viewer, state, true);
       if (isReload) pulseActiveTab();

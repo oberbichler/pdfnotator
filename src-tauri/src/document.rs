@@ -1,6 +1,7 @@
 //! One open document (= one tab): file watching, typst compilation and the
 //! feedback queue between the user and the agent working on it.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,10 +12,11 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::compiler::client::{TypstWorker, WorkerEvent, default_command};
+use crate::compiler::protocol::{Dep, fingerprint};
 use crate::events::{Emitter, name};
 use crate::feedback::{FeedbackItem, FeedbackQueue, WaitOutcome};
 use crate::paths::DocKind;
-use crate::typst::{CompileEvent, TypstWatch};
 
 /// Identifier of a document/tab, stable for the lifetime of the app.
 pub type DocId = u64;
@@ -23,6 +25,10 @@ pub type DocId = u64;
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(120);
 /// Maximum time to wait for the first compile of a freshly opened `.typ`.
 const FIRST_COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `reply` waits for the compile that covers the agent's edits.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Revisions of a compiled document kept for viewers still showing them.
+const KEPT_REVISIONS: usize = 3;
 
 /// Snapshot of one document for UI and agent.
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +39,8 @@ pub struct DocStatus {
     /// `.typ` source compiled by pdfnotator itself, if any.
     pub source: Option<String>,
     pub compile_error: Option<String>,
+    /// Warnings of the last compile (e.g. a missing font) and other notes.
+    pub compile_warning: Option<String>,
     pub version: u64,
     /// Agents currently blocked in `wait_for_feedback` for this document.
     pub listeners: usize,
@@ -69,13 +77,29 @@ pub enum WaitEnd {
     Cancelled,
 }
 
+/// One successful compile of a `.typ` document.
+#[derive(Debug, Clone)]
+struct Revision {
+    /// The document version viewers know it by.
+    version: u64,
+    generation: u64,
+    seq: u64,
+    pdf: PathBuf,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     pdf: Option<PathBuf>,
     source: Option<PathBuf>,
     watcher: Option<RecommendedWatcher>,
-    typst: Option<TypstWatch>,
+    typst: Option<TypstWorker>,
+    /// Folder of the worker's revision PDFs.
+    rev_dir: Option<PathBuf>,
+    revisions: VecDeque<Revision>,
+    /// Files the last compile read (also failed ones) and their content then.
+    compile_deps: Vec<Dep>,
     compile_error: Option<String>,
+    compile_warning: Option<String>,
     current_page: u32,
     page_count: u32,
 }
@@ -135,7 +159,6 @@ pub struct Document {
     compile_wait: (Mutex<u64>, Condvar),
     /// Async compile notification for `settle_compile`.
     compile_tx: watch::Sender<u64>,
-    last_compiled: Mutex<Option<Instant>>,
     /// Agents in `wait_for_feedback`, oldest first, with a token per wait.
     waiters: Mutex<Vec<(u64, Waiter)>>,
     /// The newest wait's agent: who superseded the older ones.
@@ -166,7 +189,6 @@ impl Document {
             reload: Arc::new((Mutex::new(ReloadState::default()), Condvar::new())),
             compile_wait: (Mutex::new(0), Condvar::new()),
             compile_tx: watch::channel(0).0,
-            last_compiled: Mutex::new(None),
             waiters: Mutex::default(),
             latest_waiter: Mutex::default(),
             next_wait: AtomicU64::new(0),
@@ -181,6 +203,7 @@ impl Document {
             path: inner.pdf.as_ref().map(|p| p.display().to_string()),
             source: inner.source.as_ref().map(|p| p.display().to_string()),
             compile_error: inner.compile_error.clone(),
+            compile_warning: inner.compile_warning.clone(),
             version: self.version.load(Ordering::SeqCst),
             listeners: self.feedback.listeners(),
             agents: {
@@ -236,49 +259,65 @@ impl Document {
     /// (Re)open the document from a canonical path. Blocking: for a `.typ`
     /// source this waits for the first compile.
     pub fn open(self: &Arc<Self>, path: &Path, kind: DocKind, root: Option<&Path>) -> Result<Opened, String> {
-        let pdf = match kind {
+        let (pdf, compiled_version) = match kind {
             DocKind::Typst => {
-                let pdf = path.with_extension("pdf");
-                let already_watching = {
+                let already_compiling = {
                     let inner = self.inner.lock().unwrap();
                     inner.source.as_deref() == Some(path) && inner.typst.is_some()
                 };
-                if !already_watching {
-                    self.start_typst(path, &pdf, root)?;
+                if !already_compiling {
+                    self.start_typst(path, root)?;
                 }
-                if !pdf.exists() {
-                    let err = self.inner.lock().unwrap().compile_error.clone();
-                    return Err(format!(
-                        "typst could not compile {}:\n{}",
-                        path.display(),
-                        err.unwrap_or_else(|| "no output was produced".into())
-                    ));
-                }
-                pdf
+                let (latest, err) = {
+                    let inner = self.inner.lock().unwrap();
+                    (
+                        inner.revisions.back().map(|r| r.version),
+                        inner.compile_error.clone(),
+                    )
+                };
+                let Some(version) = latest else {
+                    return Err(match err {
+                        Some(err) => format!("typst could not compile {}:\n{err}", path.display()),
+                        None => format!(
+                            "{} is still compiling (first compile, maybe downloading packages) – call open_pdf \
+                             again in a moment",
+                            path.display()
+                        ),
+                    });
+                };
+                (path.with_extension("pdf"), Some(version))
             }
             DocKind::Pdf => {
                 let mut inner = self.inner.lock().unwrap();
-                // keep a running typst watch when it produces exactly this PDF
-                if inner.source.as_ref().map(|s| s.with_extension("pdf")).as_deref() != Some(path) {
-                    inner.typst = None;
-                    inner.source = None;
-                    inner.compile_error = None;
+                // keep compiling when the source produces exactly this PDF
+                if inner.source.as_ref().map(|s| s.with_extension("pdf")).as_deref() == Some(path) {
+                    let version = inner.revisions.back().map(|r| r.version);
+                    (path.to_path_buf(), version)
+                } else {
+                    Self::stop_typst(&mut inner);
+                    (path.to_path_buf(), None)
                 }
-                path.to_path_buf()
             }
         };
 
-        let watcher = self.watch_file(&pdf)?;
+        // compiled documents reload on compile events, plain PDFs on file changes
+        let watcher = match compiled_version {
+            Some(_) => None,
+            None => Some(self.watch_file(&pdf)?),
+        };
         let (source, compile_error) = {
             let mut inner = self.inner.lock().unwrap();
             inner.pdf = Some(pdf.clone());
-            inner.watcher = Some(watcher);
+            inner.watcher = watcher;
             if inner.current_page == 0 {
                 inner.current_page = 1;
             }
             (inner.source.clone(), inner.compile_error.clone())
         };
-        let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+        let version = match compiled_version {
+            Some(v) => v,
+            None => self.version.fetch_add(1, Ordering::SeqCst) + 1,
+        };
         self.emitter.emit(
             name::PDF_OPENED,
             json!({ "doc": self.id, "path": pdf.display().to_string(), "version": version }),
@@ -289,6 +328,27 @@ impl Document {
             source,
             compile_error,
         })
+    }
+
+    /// PDF bytes for viewers: for a compiled document the requested revision
+    /// (default: the newest), so the bytes always match the version the viewer
+    /// labels them with; for a plain PDF the file.
+    pub fn pdf_bytes(&self, version: Option<u64>) -> Result<Vec<u8>, String> {
+        let path = {
+            let inner = self.inner.lock().unwrap();
+            if inner.revisions.is_empty() {
+                inner.pdf.clone().ok_or("document has no PDF yet")?
+            } else {
+                let rev = match version {
+                    Some(v) => inner.revisions.iter().find(|r| r.version == v),
+                    None => inner.revisions.back(),
+                };
+                rev.ok_or_else(|| format!("version {} is no longer available", version.unwrap_or_default()))?
+                    .pdf
+                    .clone()
+            }
+        };
+        std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Watch the PDF's directory (tools may replace the file atomically).
@@ -406,23 +466,33 @@ impl Document {
         });
     }
 
-    /// Start `typst watch` and block until the first compile finished (or failed).
-    fn start_typst(self: &Arc<Self>, typ: &Path, pdf: &Path, root: Option<&Path>) -> Result<(), String> {
+    /// Start the Typst worker and block until the first compile finished (or failed).
+    fn start_typst(self: &Arc<Self>, typ: &Path, root: Option<&Path>) -> Result<(), String> {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.typst = None; // stops a previous watcher
-            inner.compile_error = None;
+            Self::stop_typst(&mut inner);
         }
+        let root = match root {
+            Some(r) => std::fs::canonicalize(r).map_err(|e| format!("root {}: {e}", r.display()))?,
+            None => typ.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
+        };
+        let rev_dir = std::env::temp_dir().join("pdfnotator-revisions").join(format!(
+            "{}-{}-{}",
+            std::process::id(),
+            self.id,
+            uuid::Uuid::new_v4().simple()
+        ));
         let before = *self.compile_wait.0.lock().unwrap();
         let doc = Arc::downgrade(self);
-        let watch = TypstWatch::spawn(typ, pdf, root, move |event| {
+        let worker = TypstWorker::spawn(default_command()?, typ, &root, &rev_dir, move |event| {
             if let Some(doc) = doc.upgrade() {
-                doc.on_compiled(event);
+                doc.on_worker_event(event);
             }
         })?;
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.typst = Some(watch);
+            inner.typst = Some(worker);
+            inner.rev_dir = Some(rev_dir);
             inner.source = Some(typ.to_path_buf());
         }
         let (lock, cv) = &self.compile_wait;
@@ -431,13 +501,102 @@ impl Document {
         Ok(())
     }
 
-    fn on_compiled(&self, event: CompileEvent) {
-        let error = match event {
-            CompileEvent::Ok => None,
-            CompileEvent::Error(e) => Some(e),
+    /// Stop the worker and remove its revision PDFs.
+    fn stop_typst(inner: &mut Inner) {
+        inner.typst = None;
+        inner.source = None;
+        inner.compile_error = None;
+        inner.compile_warning = None;
+        inner.compile_deps.clear();
+        inner.revisions.clear();
+        if let Some(dir) = inner.rev_dir.take() {
+            // the worker removes its own files when it exits; this catches the rest
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        }
+    }
+
+    fn on_worker_event(&self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::Compiling => {}
+            WorkerEvent::Slow { secs } => {
+                self.inner.lock().unwrap().compile_warning = Some(format!("still compiling after {secs} s"));
+                self.changed();
+            }
+            WorkerEvent::Crashed { message } => self.on_compiled(Err(message), Vec::new(), Vec::new()),
+            WorkerEvent::Compiled {
+                generation,
+                seq,
+                ok,
+                pdf,
+                errors,
+                warnings,
+                deps,
+            } => {
+                let result = match (ok, pdf) {
+                    (true, Some(pdf)) => Ok((generation, seq, pdf)),
+                    _ => Err(errors.join("\n")),
+                };
+                self.on_compiled(result, warnings, deps);
+            }
+        }
+    }
+
+    fn on_compiled(
+        &self,
+        result: Result<(u64, u64, PathBuf), String>,
+        warnings: Vec<String>,
+        deps: Vec<Dep>,
+    ) {
+        let mut warnings = warnings;
+        let new_version = match result {
+            Ok((generation, seq, pdf)) => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(target) = inner.source.as_ref().map(|s| s.with_extension("pdf"))
+                    && let Err(e) = copy_atomically(&pdf, &target)
+                {
+                    warnings.push(format!("could not update {}: {e}", target.display()));
+                }
+                let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+                inner.revisions.push_back(Revision {
+                    version,
+                    generation,
+                    seq,
+                    pdf,
+                });
+                while inner.revisions.len() > KEPT_REVISIONS {
+                    if let Some(old) = inner.revisions.pop_front() {
+                        let _ = std::fs::remove_file(&old.pdf);
+                    }
+                }
+                if let Some(worker) = &inner.typst {
+                    let current = worker.generation();
+                    let seqs = inner
+                        .revisions
+                        .iter()
+                        .filter(|r| r.generation == current)
+                        .map(|r| r.seq)
+                        .collect();
+                    worker.keep(seqs);
+                }
+                inner.compile_error = None;
+                Some((version, inner.pdf.clone()))
+            }
+            Err(error) => {
+                self.inner.lock().unwrap().compile_error = Some(error);
+                None
+            }
         };
-        self.inner.lock().unwrap().compile_error.clone_from(&error);
-        *self.last_compiled.lock().unwrap() = Some(Instant::now());
+        let error = {
+            let mut inner = self.inner.lock().unwrap();
+            if !deps.is_empty() {
+                inner.compile_deps = deps;
+            }
+            inner.compile_warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+            inner.compile_error.clone()
+        };
         let next = {
             let mut count = self.compile_wait.0.lock().unwrap();
             *count += 1;
@@ -449,46 +608,47 @@ impl Document {
             name::COMPILE,
             json!({ "doc": self.id, "ok": error.is_none(), "error": error }),
         );
+        if let Some((version, Some(path))) = new_version {
+            self.emitter.emit(
+                name::PDF_CHANGED,
+                json!({ "doc": self.id, "path": path.display().to_string(), "version": version }),
+            );
+        }
         self.changed();
     }
 
-    /// Give a compile triggered by a recent edit a moment to finish and return
-    /// the current compile error (if pdfnotator compiles the document).
+    /// Whether every file the last compile read still has the content it read.
+    fn compile_is_current(&self) -> bool {
+        let deps = self.inner.lock().unwrap().compile_deps.clone();
+        !deps.is_empty()
+            && deps
+                .iter()
+                .all(|d| std::fs::read(&d.path).map_or(0, |b| fingerprint(&b)) == d.hash)
+    }
+
+    /// Wait for the compile that covers the files as they are on disk now
+    /// (the agent may just have saved) and return its error, if pdfnotator
+    /// compiles the document.
     pub async fn settle_compile(&self) -> Option<String> {
-        let (source, pdf, current_err) = {
-            let inner = self.inner.lock().unwrap();
-            inner.typst.as_ref()?;
-            (
-                inner.source.clone(),
-                inner.pdf.clone(),
-                inner.compile_error.clone(),
-            )
-        };
-        // Check if source file is newer than the PDF (compile still pending)
-        let source_newer = match (source.as_deref(), pdf.as_deref()) {
-            (Some(src), Some(pdf)) => {
-                let s_m = std::fs::metadata(src).and_then(|m| m.modified()).ok();
-                let p_m = std::fs::metadata(pdf).and_then(|m| m.modified()).ok();
-                matches!((s_m, p_m), (Some(s), Some(p)) if s > p)
-            }
-            _ => false,
-        };
-        // Fast path: a clean compile just completed right before `reply` arrived
-        let just_compiled = self
-            .last_compiled
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-        if just_compiled && current_err.is_none() && !source_newer {
-            return None;
-        }
+        self.inner.lock().unwrap().typst.as_ref()?;
         let mut rx = self.compile_tx.subscribe();
-        let wait = if source_newer || current_err.is_some() {
-            Duration::from_millis(1500)
-        } else {
-            Duration::from_millis(300)
-        };
-        let _ = tokio::time::timeout(wait, rx.changed()).await;
+        let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
+        while !self.compile_is_current() {
+            if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
+                let mut err = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .compile_error
+                    .clone()
+                    .unwrap_or_default();
+                if !err.is_empty() {
+                    err.push('\n');
+                }
+                err.push_str("(still compiling the latest changes – this result may be outdated)");
+                return Some(err);
+            }
+        }
         self.inner.lock().unwrap().compile_error.clone()
     }
 
@@ -589,13 +749,22 @@ impl Document {
         self.feedback.close();
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.typst = None;
+            Self::stop_typst(&mut inner);
             inner.watcher = None;
         }
         let (lock, cv) = &*self.reload;
         lock.lock().unwrap().stopped = true;
         cv.notify_all();
     }
+}
+
+/// Copy via a temporary file and rename, so readers never see half a PDF.
+fn copy_atomically(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = to.with_extension("pdf.pdfnotator-tmp");
+    std::fs::copy(from, &tmp)?;
+    std::fs::rename(&tmp, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
@@ -672,10 +841,6 @@ mod tests {
 
     #[test]
     fn typst_source_is_compiled_and_errors_reported() {
-        if crate::typst::find_typst().is_none() {
-            eprintln!("typst not installed — skipping");
-            return;
-        }
         let (doc, sink) = doc();
         let dir = tempfile::tempdir().unwrap();
         let typ = dir.path().join("doc.typ");
@@ -692,7 +857,7 @@ mod tests {
         assert!(doc.status().compile_error.unwrap().contains("unclosed"));
         assert_eq!(sink.last(name::COMPILE).unwrap()["ok"], json!(false));
 
-        // opening the produced PDF keeps the typst watch running
+        // opening the produced PDF keeps compiling the source
         doc.open(&opened.pdf, DocKind::Pdf, None).unwrap();
         assert!(doc.source().is_some());
         doc.close();
@@ -700,9 +865,6 @@ mod tests {
 
     #[test]
     fn broken_typst_without_pdf_is_an_error() {
-        if crate::typst::find_typst().is_none() {
-            return;
-        }
         let (doc, _) = doc();
         let dir = tempfile::tempdir().unwrap();
         let typ = dir.path().join("bad.typ");
@@ -712,6 +874,75 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("could not compile"), "{err}");
         doc.close();
+    }
+
+    fn typst_doc(files: &[(&str, &str)]) -> (Arc<Document>, Arc<RecordingSink>, tempfile::TempDir, PathBuf) {
+        let (doc, sink) = doc();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, text) in files {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        (doc, sink, dir, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reply_sees_error_saved_in_included_file() {
+        let (doc, _, _dir, root) = typst_doc(&[("main.typ", "#include \"part.typ\""), ("part.typ", "fine")]);
+        let main = root.join("main.typ");
+        tokio::task::block_in_place(|| doc.open(&main, DocKind::Typst, None)).unwrap();
+        assert_eq!(doc.settle_compile().await, None);
+        // the agent saves a broken include and replies right away
+        std::fs::write(root.join("part.typ"), "#broken(").unwrap();
+        let err = doc.settle_compile().await.expect("error expected");
+        assert!(err.starts_with("part.typ:1:"), "{err}");
+        std::fs::write(root.join("part.typ"), "fixed").unwrap();
+        assert_eq!(doc.settle_compile().await, None);
+        doc.close();
+    }
+
+    #[test]
+    fn pdf_bytes_match_the_requested_revision() {
+        let (doc, sink, _dir, root) = typst_doc(&[("main.typ", "= One")]);
+        let main = root.join("main.typ");
+        doc.open(&main, DocKind::Typst, None).unwrap();
+        let v1 = doc.status().version;
+        let one = doc.pdf_bytes(Some(v1)).unwrap();
+        assert!(one.starts_with(b"%PDF"));
+        assert_eq!(
+            std::fs::read(root.join("main.pdf")).unwrap(),
+            one,
+            "PDF next to the source"
+        );
+
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::write(&main, "= Two, a longer title").unwrap();
+        assert!(wait_until(|| doc.status().version > v1));
+        let v2 = sink.last(name::PDF_CHANGED).unwrap()["version"].as_u64().unwrap();
+        assert_eq!(v2, doc.status().version);
+        assert_eq!(
+            doc.pdf_bytes(Some(v1)).unwrap(),
+            one,
+            "older revision still served"
+        );
+        assert_ne!(doc.pdf_bytes(Some(v2)).unwrap(), one);
+        assert_eq!(doc.pdf_bytes(None).unwrap(), doc.pdf_bytes(Some(v2)).unwrap());
+        assert!(doc.pdf_bytes(Some(999)).is_err());
+        doc.close();
+    }
+
+    #[test]
+    fn closing_removes_revisions() {
+        let (doc, _, _dir, root) = typst_doc(&[("main.typ", "= One")]);
+        doc.open(&root.join("main.typ"), DocKind::Typst, None).unwrap();
+        let rev_dir = doc.inner.lock().unwrap().rev_dir.clone().unwrap();
+        assert!(rev_dir.read_dir().unwrap().next().is_some());
+        doc.close();
+        assert!(
+            wait_until(|| !rev_dir.exists()),
+            "{} still exists",
+            rev_dir.display()
+        );
     }
 
     #[tokio::test]

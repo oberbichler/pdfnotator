@@ -20,6 +20,7 @@
 mod bench;
 mod bridge;
 mod commands;
+mod compiler;
 mod document;
 mod events;
 mod feedback;
@@ -28,7 +29,6 @@ mod mcp;
 mod paths;
 mod remote;
 mod session;
-mod typst;
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,15 +49,18 @@ USAGE:
 
 ENVIRONMENT:
     PDFNOTATOR_PORT        HTTP port (default 4747)
-    PDFNOTATOR_TYPST       path of the typst binary
     PDFNOTATOR_REMOTE      1 = share with tablets on start (prints the pairing URL)
     PDFNOTATOR_REMOTE_PORT port for tablets (default 4748)";
 
 /// Parsed command line.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
-    Viewer { file: Option<String> },
+    Viewer {
+        file: Option<String>,
+    },
     Mcp,
+    /// Internal: compile a Typst project for the viewer (see `compiler::worker`).
+    TypstWorker,
     Help,
     Version,
 }
@@ -68,6 +71,7 @@ impl Cli {
         for arg in args {
             match arg.as_str() {
                 "--mcp" => return Self::Mcp,
+                "--typst-worker" => return Self::TypstWorker,
                 "-h" | "--help" => return Self::Help,
                 "-V" | "--version" => return Self::Version,
                 // ignore unknown flags (e.g. macOS -psn_…)
@@ -94,6 +98,7 @@ pub fn run() {
         Cli::Help => println!("{HELP}"),
         Cli::Version => println!("pdfnotator {}", env!("CARGO_PKG_VERSION")),
         Cli::Mcp => bridge::run(port),
+        Cli::TypstWorker => compiler::worker::run_worker(),
         Cli::Viewer { file } => run_viewer(port, file),
     }
 }
@@ -229,7 +234,7 @@ fn serve(
     Ok(())
 }
 
-/// Quit cleanly on SIGTERM/SIGINT/SIGHUP so `typst watch` children are stopped
+/// Quit cleanly on SIGTERM/SIGINT/SIGHUP so Typst worker processes are stopped
 /// and waiting agents are told to come back.
 #[cfg(unix)]
 fn exit_on_signal(app: tauri::AppHandle, signalled: Arc<AtomicBool>) {
