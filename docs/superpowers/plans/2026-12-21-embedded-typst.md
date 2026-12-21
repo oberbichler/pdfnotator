@@ -56,8 +56,8 @@
 - `struct Dep { path: PathBuf, hash: u64 }`
 - `fn fingerprint(bytes: &[u8]) -> u64` – entfernt UTF-8-BOM, hasht mit `DefaultHasher`.
 
-- [ ] Test `fingerprint_ignores_bom`: `fingerprint(b"\xEF\xBB\xBFa") == fingerprint(b"a")`.
-- [ ] Test `messages_roundtrip`: jede Variante → JSON-Zeile ohne `\n` → zurück gleich.
+- [x] Test `fingerprint_ignores_bom`: `fingerprint(b"\xEF\xBB\xBFa") == fingerprint(b"a")`.
+- [x] Test `messages_roundtrip`: jede Variante → JSON-Zeile ohne `\n` → zurück gleich.
 
 ### Task 3: Worker-Prozess
 
@@ -67,8 +67,8 @@
 
 Verhalten: Nach `Open` → `ProjectWorld`; überwacht die Ordner der Abhängigkeiten (`notify`, NonRecursive), filtert auf Abhängigkeitspfade, Entprellung 50 ms; sendet `Changed` bei jeder Änderung (auch während einer Kompilierung), `Compiling` vor jedem Lauf; schreibt PDF nach `rev_dir/w<pid>-<seq>.pdf` (temp + rename); `deps` mit Fingerprints der von Typst gelesenen Inhalte; Änderungen während Lauf → genau ein Nachlauf. stdin geschlossen → Prozess endet. `Keep` löscht Revisionsdateien/Dokumente mit anderer `seq` (außer der neuesten).
 
-- [ ] Test `worker_compiles_and_recompiles` (startet `run_worker`-Logik über eine In-Process-Schleife mit Pipes): Open → `Compiled{ok}` mit existierender PDF; Datei per Umbenennen ersetzen → zweites `Compiled`.
-- [ ] Test `worker_reports_errors_and_deps`: Fehler in `part.typ` → `Compiled{ok:false, errors[0] startet mit "part.typ:"}`, `deps` enthält `part.typ`.
+- [x] Test `worker_compiles_and_recompiles` (startet `run_worker`-Logik über eine In-Process-Schleife mit Pipes): Open → `Compiled{ok}` mit existierender PDF; Datei per Umbenennen ersetzen → zweites `Compiled`.
+- [x] Test `worker_reports_errors_and_deps`: Fehler in `part.typ` → `Compiled{ok:false, errors[0] startet mit "part.typ:"}`, `deps` enthält `part.typ`.
 
 ### Task 4: Worker-Steuerung im App-Prozess
 
@@ -81,9 +81,9 @@ Verhalten: Nach `Open` → `ProjectWorld`; überwacht die Ordner der Abhängigke
 - Watchdog: > 30 s im Lauf → `Slow`; `Changed` während > 30 s Lauf → Neustart mit `compile_now: true`; > 5 min → kill + `Crashed`. Absturz → `Crashed{stderr-Ende}`, Neustart mit `compile_now: false` und `deps_hint` = letzte Abhängigkeiten. Generationsnummer: Events alter Instanzen verwerfen.
 - Worker-Binary: `std::env::current_exe()`; in Tests per `PDFNOTATOR_WORKER_EXE` überschreibbar (Cargo setzt `CARGO_BIN_EXE_pdfnotator` nur für Integrationstests – Unit-Tests nutzen eine In-Process-Fabrik `spawn_with(command)`).
 
-- [ ] Test `crash_is_reported_and_worker_restarts_on_change` (Fake-Worker-Skript, das abstürzt).
-- [ ] Test `stale_generation_events_are_ignored`.
-- [ ] Test `drop_kills_process`.
+- [x] Test `crash_is_reported_and_worker_restarts_on_change` (Fake-Worker-Skript, das abstürzt).
+- [x] Test `stale_generation_events_are_ignored`.
+- [x] Test `drop_kills_process`.
 
 ### Task 5: Document auf Worker + Revisionen umstellen
 
@@ -97,18 +97,18 @@ Verhalten: Nach `Open` → `ProjectWorld`; überwacht die Ordner der Abhängigke
 - `.pdf` neben der Quelle per temp + rename; Fehler → Warnung in `compile_error`-Nachbarfeld `compile_warning`.
 - `pdf-changed` kommt vom Worker-Ereignis; PDF-Datei-Beobachter nur noch für reine PDFs.
 
-- [ ] Bestehende Tests `typst_source_is_compiled_and_errors_reported`, `broken_typst_without_pdf_is_an_error` ohne `find_typst`-Guard.
-- [ ] Test `reply_sees_error_saved_in_included_file`: Datei mit Fehler speichern, sofort `settle_compile()` → Fehler enthält `part.typ`.
-- [ ] Test `read_pdf_returns_bytes_of_requested_revision`.
-- [ ] Test `closing_document_stops_worker_and_removes_revisions`.
+- [x] Bestehende Tests `typst_source_is_compiled_and_errors_reported`, `broken_typst_without_pdf_is_an_error` ohne `find_typst`-Guard.
+- [x] Test `reply_sees_error_saved_in_included_file`: Datei mit Fehler speichern, sofort `settle_compile()` → Fehler enthält `part.typ`.
+- [x] Test `read_pdf_returns_bytes_of_requested_revision`.
+- [x] Test `closing_document_stops_worker_and_removes_revisions`.
 
 ### Task 6: Profile, Doku, CI, Aufräumen
 
 **Files:** `src-tauri/Cargo.toml` (Profile), `src-tauri/src/lib.rs` (HELP ohne `PDFNOTATOR_TYPST`), `README.md`, `.github/workflows/ci.yml` (ohne `setup-typst`), `.github/workflows/release.yml` (Scoop ohne Typst-`notes`/`suggest`), `src-tauri/src/mcp/{text,tools}.rs` (kein „typst watch“), `CHANGELOG.md` (Unreleased).
 
-- [ ] `npm run check` grün; Release-Build kompiliert, App startet, `examples/report.typ` per Playwright-Remote geöffnet, Editieren lädt neu, Fehler sichtbar.
-- [ ] Performance: kleine Änderung an `examples/report.typ` – Kompilierzeit Worker vs. `typst watch` notiert.
-- [ ] PR 1 öffnen.
+- [x] `npm run check` grün; Release-Build kompiliert, App startet, `examples/report.typ` per Playwright-Remote geöffnet, Editieren lädt neu, Fehler sichtbar.
+- [x] Performance: kleine Änderung an `examples/report.typ` – Kompilierzeit Worker vs. `typst watch` notiert.
+- [x] PR 1 öffnen.
 
 ## PR 2 – Zuordnung
 

@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Typst is built in: `.typ` files compile without a separate Typst installation (Typst 0.15.1), and a little
+  faster than with `typst watch`. Packages, fonts and the `TYPST_FONT_PATHS` / `TYPST_PACKAGE_PATH` /
+  `TYPST_PACKAGE_CACHE_PATH` variables work as in the Typst CLI.
+- Compiling runs in a separate process per document: a crash or a compile that never ends no longer affects the
+  app, it is reported and the next save tries again.
+- Compile errors are one line each (`file:line:col: error: …`) and include the file of an included source; compile
+  warnings such as a missing font are reported to the agent.
+- `reply` waits for the compile that covers the agent's latest edits – also in included files – before it reports
+  whether the document compiles.
+
+### Removed
+
+- `PDFNOTATOR_TYPST` – there is no external Typst binary any more.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

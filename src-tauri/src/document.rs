@@ -476,12 +476,8 @@ impl Document {
             Some(r) => std::fs::canonicalize(r).map_err(|e| format!("root {}: {e}", r.display()))?,
             None => typ.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
         };
-        let rev_dir = std::env::temp_dir().join("pdfnotator-revisions").join(format!(
-            "{}-{}-{}",
-            std::process::id(),
-            self.id,
-            uuid::Uuid::new_v4().simple()
-        ));
+        let rev_dir =
+            crate::compiler::revisions_dir().join(format!("{}-{}", self.id, uuid::Uuid::new_v4().simple()));
         let before = *self.compile_wait.0.lock().unwrap();
         let doc = Arc::downgrade(self);
         let worker = TypstWorker::spawn(default_command()?, typ, &root, &rev_dir, move |event| {
@@ -510,11 +506,10 @@ impl Document {
         inner.compile_deps.clear();
         inner.revisions.clear();
         if let Some(dir) = inner.rev_dir.take() {
-            // the worker removes its own files when it exits; this catches the rest
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
-                let _ = std::fs::remove_dir_all(dir);
-            });
+            // a worker still finishing a compile cannot recreate the folder
+            if std::fs::remove_dir_all(&dir).is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
