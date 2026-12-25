@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
 ### Added
 
 - Comments on a Typst document tell the agent where in the source the marked text, area or sketch shape comes from
@@ -267,7 +269,8 @@ All notable changes to this project are documented here. The format is based on
 - User interface in all 24 official EU languages.
 - File associations for `.typ` and `.pdf`, single-instance hand-over from the command line.
 
-[Unreleased]: ../../compare/v0.10.0...HEAD
+[Unreleased]: ../../compare/v0.11.0...HEAD
+[0.11.0]: ../../compare/v0.10.0...v0.11.0
 [0.10.0]: ../../compare/v0.9.1...v0.10.0
 [0.9.1]: ../../compare/v0.9.0...v0.9.1
 [0.9.0]: ../../compare/v0.8.3...v0.9.0
