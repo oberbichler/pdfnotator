@@ -97,6 +97,19 @@ pub struct SourceHit {
     pub snippet: String,
     /// Fingerprint of the file content as compiled.
     pub hash: u64,
+    /// Where the lines are in the current file (filled in when delivered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<crate::anchors::Now>,
+}
+
+/// The source hits for one lookup.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mapping {
+    pub hits: Vec<SourceHit>,
+    /// Ranges left out.
+    pub more: u32,
+    /// Content of the hit files as compiled, by fingerprint.
+    pub texts: std::collections::BTreeMap<u64, String>,
 }
 
 /// A file a compilation read, with the fingerprint of the content it used.
@@ -134,6 +147,11 @@ pub enum Event {
         hits: Vec<SourceHit>,
         /// Ranges left out (only the first few are reported).
         more: u32,
+        /// Content of the hit files as compiled, by fingerprint (for following
+        /// the lines through later edits). A list: integer map keys do not
+        /// survive serde's tagged enums.
+        #[serde(default)]
+        texts: Vec<(u64, String)>,
     },
 }
 
@@ -226,8 +244,10 @@ mod tests {
                     byte_end: 20,
                     snippet: "Hello".into(),
                     hash: 9,
+                    now: None,
                 }],
                 more: 0,
+                texts: vec![(9, "Hello".to_owned())],
             },
         ];
         let mut buf = Vec::new();

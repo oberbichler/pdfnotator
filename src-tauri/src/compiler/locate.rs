@@ -13,7 +13,7 @@ use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
 use typst::syntax::{FileId, LinkedNode, Source, Span, SyntaxKind};
 use typst_layout::PagedDocument;
 
-use super::protocol::{Query, RefKind, SourceHit, fingerprint};
+use super::protocol::{Mapping, Query, RefKind, SourceHit, fingerprint};
 use super::world::Sources;
 
 /// Ranges reported per query; the rest is counted.
@@ -313,12 +313,12 @@ fn resolve(rev: &Revision, origin: &Origin) -> Option<Resolved> {
 }
 
 /// Answer a query; `None` page or a shape mismatch yields nothing.
-pub fn locate(rev: &Revision, page: u32, aspect: Option<f64>, query: &Query) -> (Vec<SourceHit>, u32) {
+pub fn locate(rev: &Revision, page: u32, aspect: Option<f64>, query: &Query) -> Mapping {
     let Some(page) = page
         .checked_sub(1)
         .and_then(|i| rev.document.pages().get(i as usize))
     else {
-        return (Vec::new(), 0);
+        return Mapping::default();
     };
     // the PDF page includes the bleed, the frame does not
     let bleed = page.bleed;
@@ -328,12 +328,12 @@ pub fn locate(rev: &Revision, page: u32, aspect: Option<f64>, query: &Query) -> 
         (size.y + bleed.top + bleed.bottom).to_pt(),
     );
     if w <= 0.0 || h <= 0.0 {
-        return (Vec::new(), 0);
+        return Mapping::default();
     }
     if let Some(a) = aspect
         && ((w / h) - a).abs() / a > ASPECT_TOLERANCE
     {
-        return (Vec::new(), 0);
+        return Mapping::default();
     }
     let to_pt = |nx: f64, ny: f64| (nx * w - bleed.left.to_pt(), ny * h - bleed.top.to_pt());
     let to_rect = |r: &[f64; 4]| {
@@ -403,7 +403,7 @@ struct Group {
     elements: usize,
 }
 
-fn merge(rev: &Revision, resolved: &[Resolved], largest: bool) -> (Vec<SourceHit>, u32) {
+fn merge(rev: &Revision, resolved: &[Resolved], largest: bool) -> Mapping {
     let mut groups: Vec<Group> = Vec::new();
     for r in resolved {
         let Some(file) = rev.sources.files.get(&r.file) else {
@@ -452,6 +452,7 @@ fn merge(rev: &Revision, resolved: &[Resolved], largest: bool) -> (Vec<SourceHit
     // exact text first, generated after
     groups.sort_by_key(|g| matches!(g.kind, RefKind::Generated));
     let more = u32::try_from(groups.len().saturating_sub(MAX_HITS)).unwrap_or(u32::MAX);
+    let mut texts = std::collections::BTreeMap::new();
     let hits = groups
         .into_iter()
         .take(MAX_HITS)
@@ -466,11 +467,17 @@ fn merge(rev: &Revision, resolved: &[Resolved], largest: bool) -> (Vec<SourceHit
                 byte_start: g.bytes.0,
                 byte_end: g.bytes.1,
                 snippet: snippet(&file.source, g.lines.0),
-                hash: fingerprint(file.source.text().as_bytes()),
+                hash: {
+                    let text = file.source.text();
+                    let hash = fingerprint(text.as_bytes());
+                    texts.entry(hash).or_insert_with(|| text.to_owned());
+                    hash
+                },
+                now: None,
             })
         })
         .collect();
-    (hits, more)
+    Mapping { hits, more, texts }
 }
 
 fn snippet(source: &Source, line: usize) -> String {
@@ -551,7 +558,7 @@ mod tests {
 
     fn text_query(rev: &Revision, needle: &str) -> Vec<SourceHit> {
         let rect = find_text(rev, 0, needle);
-        locate(rev, 1, None, &Query::Text { rects: vec![rect] }).0
+        locate(rev, 1, None, &Query::Text { rects: vec![rect] }).hits
     }
 
     #[test]
@@ -619,12 +626,12 @@ mod tests {
                 at: [0.2, find_text(&f.rev, 0, "Text above")[1] + 0.06],
             },
         )
-        .0;
+        .hits;
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].line_start, 3);
         assert!(hits[0].snippet.starts_with("#image"));
         // nothing in the bottom corner of the page
-        let (hits, more) = locate(
+        let Mapping { hits, more, .. } = locate(
             &f.rev,
             1,
             None,
@@ -641,10 +648,10 @@ mod tests {
         let f = compile(&[("main.typ", "Hello world.\n")]);
         let rect = find_text(&f.rev, 0, "Hello");
         let q = Query::Text { rects: vec![rect] };
-        assert!(locate(&f.rev, 1, Some(1.5), &q).0.is_empty());
-        assert!(locate(&f.rev, 2, None, &q).0.is_empty());
+        assert!(locate(&f.rev, 1, Some(1.5), &q).hits.is_empty());
+        assert!(locate(&f.rev, 2, None, &q).hits.is_empty());
         let a4 = 210.0 / 297.0;
-        assert!(!locate(&f.rev, 1, Some(a4), &q).0.is_empty());
+        assert!(!locate(&f.rev, 1, Some(a4), &q).hits.is_empty());
     }
 
     #[test]
@@ -659,7 +666,7 @@ mod tests {
             ("c.typ", "Gamma text.\n"),
             ("d.typ", "Delta text.\n"),
         ]);
-        let (hits, more) = locate(
+        let Mapping { hits, more, .. } = locate(
             &f.rev,
             1,
             None,
@@ -679,7 +686,7 @@ mod tests {
     #[test]
     fn rotated_text_is_found() {
         let f = compile(&[("main.typ", "#rotate(90deg, reflow: true)[Turned words]\n")]);
-        let (hits, _) = locate(
+        let Mapping { hits, .. } = locate(
             &f.rev,
             1,
             None,

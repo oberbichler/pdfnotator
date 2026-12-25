@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::protocol::{Dep, Event, MapRequest, Query, Request, SourceHit, recv, send};
+use super::protocol::{Dep, Event, MapRequest, Mapping, Query, Request, recv, send};
 
 /// A compile running longer than this is reported as slow.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
@@ -97,7 +97,7 @@ struct State {
     restarts: VecDeque<Instant>,
     stopped: bool,
     /// Mapping requests waiting for their answer.
-    pending_maps: std::collections::HashMap<u64, std::sync::mpsc::Sender<(Vec<SourceHit>, u32)>>,
+    pending_maps: std::collections::HashMap<u64, std::sync::mpsc::Sender<Mapping>>,
     next_map: u64,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
@@ -182,7 +182,7 @@ impl WorkerHandle {
         aspect: Option<f64>,
         query: Query,
         timeout: Duration,
-    ) -> Option<(Vec<SourceHit>, u32)> {
+    ) -> Option<Mapping> {
         let (tx, rx) = std::sync::mpsc::channel();
         let id = {
             let mut st = self.shared.state.lock().unwrap();
@@ -325,9 +325,18 @@ fn read_events(stdout: impl Read, generation: u64, shared: &Weak<Shared>) {
                     }
                     None
                 }
-                Event::Mapped { id, hits, more } => {
+                Event::Mapped {
+                    id,
+                    hits,
+                    more,
+                    texts,
+                } => {
                     if let Some(tx) = st.pending_maps.remove(&id) {
-                        let _ = tx.send((hits, more));
+                        let _ = tx.send(Mapping {
+                            hits,
+                            more,
+                            texts: texts.into_iter().collect(),
+                        });
                     }
                     None
                 }
