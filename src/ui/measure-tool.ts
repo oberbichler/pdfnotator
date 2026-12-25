@@ -5,9 +5,11 @@
  * which can be typed as a ratio or calibrated from a line of known length.
  * With measurements on the page, typing opens a comment that carries them.
  */
+
 import { getLocale, t } from "../i18n";
 import type { CommentDraft } from "../lib/comments";
 import { clamp, type NRect } from "../lib/geometry";
+import { locateFor } from "../lib/locate";
 import {
   calibrate,
   describeMeasures,
@@ -575,6 +577,7 @@ export function commentMeasures(initialText = ""): boolean {
     rect,
     measures,
     measureScale: scale,
+    locate: locateFor(pv.canvasVersion, pv.w / pv.h, { kind: "area", rect }),
     measureInfo: [
       `scale ${scaleLabel(scale, true)}, values in ${scale.unit}`,
       ...describeMeasures(measures, page, scale, (p) => textInRect(pv, reach(p), true)),

@@ -163,6 +163,7 @@ pub fn router(session: Arc<Session>, token: Arc<str>, assets: Assets, stop: watc
             post(feedback).layer(DefaultBodyLimit::max(MAX_FEEDBACK_BODY)),
         )
         .route("/remote/view/{doc}", post(view))
+        .route("/remote/leases/{doc}", post(leases))
         .route("/remote/close/{doc}", post(close))
         .fallback(get(asset))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -345,6 +346,20 @@ struct View {
 async fn view(State(st): State<AppState>, Path(doc): Path<DocId>, Json(v): Json<View>) -> StatusCode {
     if let Some(d) = st.session.document(doc) {
         d.set_view(v.page, v.page_count);
+    }
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Leases {
+    client: String,
+    versions: Vec<u64>,
+}
+
+async fn leases(State(st): State<AppState>, Path(doc): Path<DocId>, Json(l): Json<Leases>) -> StatusCode {
+    if let Some(d) = st.session.document(doc) {
+        // tablets are told apart from the desktop viewer
+        d.set_leases(&format!("remote:{}", l.client), l.versions);
     }
     StatusCode::NO_CONTENT
 }

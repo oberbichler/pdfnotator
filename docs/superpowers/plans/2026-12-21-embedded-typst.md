@@ -116,19 +116,19 @@ Verhalten: Nach `Open` → `ProjectWorld`; überwacht die Ordner der Abhängigke
 
 **Files:** `src/viewer.ts` (Revision pro Canvas/Textebene), `src/ui/selection.ts`, `src/ui/sketch-tool.ts`, `src/ui/measure-tool.ts`, `src/lib/comments.ts` (Payload: `revision`, `rects` mit `page`, `shapes[].revision`, `measurePoints`), `src/backend.ts` (`setLeases(doc, versions)`), `src-tauri/src/commands.rs`, `src-tauri/src/remote.rs`.
 
-- [ ] vitest `payload_carries_revision_and_rects`; `selection_across_revisions_has_no_revision`.
+- [x] Umgesetzt als `locate`-Anfragen pro Kommentar/Form mit Revision und Seitenverhältnis (`src/lib/locate.ts`), Leases pro Viewer (Desktop und jedes Tablet getrennt, 2 min gültig, alle 30 s erneuert); vitest `locate.test.ts`.
 
 ### Task 8: Zuordnung im Worker
 
 **Files:** Create `src-tauri/src/compiler/locate.rs`; Modify `protocol.rs` (`MapRequest { id, seq, page, rects, points }`, `MapResponse { id, refs: Vec<RawRef>, more: u32 }`, `RawRef { file_id_display, path: Option<PathBuf>, start: usize, end: usize, kind: Exact|Generated{via}|Package, snapshot_hash: u64 }`), `worker.rs` (Revisionen nach `seq` halten).
 
-- [ ] Tests mit Fixture-Projekt: Text, Fläche, Bild, Formel, Link, gedrehter Text, Fußnote (kein riesiger Bereich), Inhaltsverzeichnis → `Generated`, `@preview` → `Package`, `@local` → eigene Datei, leere Fläche → nichts, Seitenverhältnis falsch → nichts.
+- [x] Tests: Text in eingebundener Datei, Markup/Anführungszeichen, Fußnote, Überschriften-Nummer → `Generated`, Inhaltsverzeichnis → `Shared`, Bild, leere Fläche, große Fläche gekappt, falsches Seitenverhältnis/Seite, gedrehter Text. Offen: `@preview`/`@local` (bräuchte Paket-Cache bzw. globale Umgebungsvariable im Test).
 
 ### Task 9: Backend befüllt `source`, Agent-Text
 
 **Files:** `src-tauri/src/feedback.rs` (`SourceRef`, `source`, `source_more`, Form-`source`), `src-tauri/src/document.rs` (`submit` reiht sofort ein, Zuordnung asynchron, Abholung wartet max. 2 s), `src-tauri/src/mcp/text.rs`.
 
-- [ ] Tests: Reihenfolge bleibt bei asynchroner Zuordnung; Agent-Text-Zeilen exakt wie im Spec.
+- [x] Ein Zuordnungs-Thread pro Dokument reiht Kommentare nach der Zuordnung (max. 2 s) in Eingangsreihenfolge ein. Tests: `comments_get_sources_and_keep_their_order`, `leased_revisions_survive_newer_compiles`, `source_locations_are_listed_under_the_header`.
 
 ## PR 3 – Umrechnung
 

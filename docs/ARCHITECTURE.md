@@ -23,7 +23,7 @@ and handles all interaction.
 | `session.rs`  | All open documents (tabs) and which agent session (`mcp-session-id`) works on which; routes tool calls                                                          |
 | `document.rs` | One document: PDF watcher with debounce, Typst worker and its revisions, feedback queue, status snapshot                                                        |
 | `feedback.rs` | `FeedbackItem` and `FeedbackQueue` — the hand-over between UI (producer) and agent (blocking consumer)                                                          |
-| `compiler/`   | Embedded Typst: `world` (files, packages, fonts), `worker` (the `--typst-worker` process: watch, compile, write revisions), `client` (start, watchdog, restart) |
+| `compiler/`   | Embedded Typst: `world` (files, packages, fonts), `worker` (the `--typst-worker` process: watch, compile, write revisions), `client` (start, watchdog, restart), `locate` (PDF position → source lines of a compiled revision) |
 | `mcp/`        | Transport-independent MCP: protocol negotiation, tools, prompts, tasks, rendering feedback for the agent                                                        |
 | `http.rs`     | axum router: `POST /mcp` (streamable HTTP, JSON responses) and the REST API, Host/Origin guard                                                                  |
 | `bridge.rs`   | stdio transport. Answers `initialize`/`server/discover`/`tools/list` locally, forwards tool calls (launching the viewer) and `tasks/*` (never launching it)     |

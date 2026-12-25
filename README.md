@@ -106,7 +106,7 @@ restarts the app and reopens the document.
 | Tool                                 | Purpose                                                                       |
 | ------------------------------------ | ----------------------------------------------------------------------------- |
 | `open_pdf(path, root?)`              | Open a `.typ` (compiled on every save) or `.pdf`                              |
-| `wait_for_feedback(path)`            | Wait until the user comments; compact: quote, page, comment, small screenshot |
+| `wait_for_feedback(path)`            | Wait until the user comments; compact: quote, page, comment, small screenshot and – for Typst – the source lines |
 | `get_comments(path, ids)`            | On demand: full quote, surrounding page text, full-resolution screenshot      |
 | `reply(path, message, resolved_ids)` | Answer in the viewer, mark comments done, report compile errors               |
 | `viewer_status(path?)`               | Document, compile status, current page, all open documents                    |

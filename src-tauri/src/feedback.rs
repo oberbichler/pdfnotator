@@ -7,6 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
+use crate::compiler::protocol::{Query, SourceHit};
+
 /// What a comment refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +61,27 @@ pub struct FeedbackShape {
     /// Typed note (text shapes).
     #[serde(default)]
     pub label: Option<String>,
+    /// Where in the Typst source the shape points (filled in by pdfnotator).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<SourceHit>,
+}
+
+/// What the viewer asks pdfnotator to look up in the source for a comment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocateRequest {
+    /// Document version the user saw when marking (per gesture).
+    pub revision: u64,
+    /// Width / height of the page in the viewer.
+    #[serde(default)]
+    pub aspect: Option<f64>,
+    /// Index into `shapes` this belongs to; `None` = the comment itself.
+    #[serde(default)]
+    pub shape: Option<usize>,
+    pub query: Query,
+    /// Tried when `query` finds nothing.
+    #[serde(default)]
+    pub fallback: Option<Query>,
 }
 
 /// One comment from the user.
@@ -100,6 +123,20 @@ pub struct FeedbackItem {
     /// Full-resolution PNG of a sketch's region without the sketch.
     #[serde(default)]
     pub clean: Option<String>,
+    /// Lookups requested by the viewer (consumed when the comment arrives).
+    #[serde(default, skip_serializing)]
+    pub locate: Vec<LocateRequest>,
+    /// Where in the Typst source the comment points (filled in by pdfnotator).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<SourceHit>,
+    /// Further source ranges left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub source_more: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// After the first comment arrives, wait this long so a burst is delivered together.
@@ -328,6 +365,9 @@ pub(crate) fn item(id: &str) -> FeedbackItem {
         shapes: Vec::new(),
         measurements: Vec::new(),
         clean: None,
+        locate: Vec::new(),
+        source: Vec::new(),
+        source_more: 0,
     }
 }
 

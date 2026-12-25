@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use super::locate::{Revision, locate};
 use super::protocol::{Event, Request, recv, send};
 use super::world::ProjectWorld;
 
@@ -74,6 +75,21 @@ pub fn serve(input: impl BufRead + Send + 'static, out: &Output) {
                 }
             }
             Ok(Msg::Req(Request::Keep { seqs })) => state.keep(&seqs),
+            Ok(Msg::Req(Request::Map(req))) => {
+                let (hits, more) = state
+                    .revisions
+                    .get(&req.seq)
+                    .map(|rev| locate(rev, req.page, req.aspect, &req.query))
+                    .unwrap_or_default();
+                emit(
+                    &state.out,
+                    &Event::Mapped {
+                        id: req.id,
+                        hits,
+                        more,
+                    },
+                );
+            }
             Ok(Msg::Changed) => due = Some(Instant::now() + DEBOUNCE),
             Err(RecvTimeoutError::Timeout) => {
                 due = None;
@@ -99,6 +115,8 @@ struct State {
     seq: u64,
     /// Revision PDFs written by this worker.
     pdfs: BTreeMap<u64, PathBuf>,
+    /// Compiled documents with their sources, for mapping.
+    revisions: BTreeMap<u64, Revision>,
 }
 
 impl State {
@@ -114,6 +132,7 @@ impl State {
             changed: Arc::default(),
             seq: 0,
             pdfs: BTreeMap::new(),
+            revisions: BTreeMap::new(),
         }
     }
 
@@ -217,6 +236,11 @@ impl State {
                 None
             }
         });
+        if pdf.is_some()
+            && let Some(doc) = compiled.document
+        {
+            self.revisions.insert(seq, Revision::new(doc, compiled.sources));
+        }
         let mut files: Vec<PathBuf> = compiled.dependencies.iter().map(|d| d.path.clone()).collect();
         files.extend(main);
         self.watch(&files);
@@ -245,6 +269,8 @@ impl State {
 
     fn keep(&mut self, seqs: &[u64]) {
         let newest = self.pdfs.keys().next_back().copied();
+        self.revisions
+            .retain(|seq, _| seqs.contains(seq) || Some(*seq) == newest);
         self.pdfs.retain(|seq, path| {
             let keep = seqs.contains(seq) || Some(*seq) == newest;
             if !keep {

@@ -3,6 +3,7 @@
 
 pub mod client;
 mod downloader;
+pub mod locate;
 pub mod protocol;
 pub mod worker;
 

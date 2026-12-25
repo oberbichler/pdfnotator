@@ -13,9 +13,9 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::compiler::client::{TypstWorker, WorkerEvent, default_command};
-use crate::compiler::protocol::{Dep, fingerprint};
+use crate::compiler::protocol::{Dep, SourceHit, fingerprint};
 use crate::events::{Emitter, name};
-use crate::feedback::{FeedbackItem, FeedbackQueue, WaitOutcome};
+use crate::feedback::{FeedbackItem, FeedbackQueue, LocateRequest, WaitOutcome};
 use crate::paths::DocKind;
 
 /// Identifier of a document/tab, stable for the lifetime of the app.
@@ -27,8 +27,16 @@ const RELOAD_DEBOUNCE: Duration = Duration::from_millis(120);
 const FIRST_COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `reply` waits for the compile that covers the agent's edits.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Revisions of a compiled document kept for viewers still showing them.
-const KEPT_REVISIONS: usize = 3;
+/// Revisions of a compiled document kept at most (the newest plus those
+/// viewers still show).
+const MAX_REVISIONS: usize = 8;
+/// A viewer's report of the revisions it uses holds this long (it repeats
+/// the report while open; a closed tablet stops reporting).
+const LEASE_TTL: Duration = Duration::from_mins(2);
+/// Time budget for looking up the source of one comment.
+const LOCATE_BUDGET: Duration = Duration::from_secs(2);
+/// Source ranges reported per comment.
+const MAX_SOURCES: usize = 3;
 
 /// Snapshot of one document for UI and agent.
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +104,8 @@ struct Inner {
     /// Folder of the worker's revision PDFs.
     rev_dir: Option<PathBuf>,
     revisions: VecDeque<Revision>,
+    /// Revisions each viewer still shows (desktop, tablets) and when it said so.
+    leases: std::collections::HashMap<String, (Vec<u64>, Instant)>,
     /// Files the last compile read (also failed ones) and their content then.
     compile_deps: Vec<Dep>,
     compile_error: Option<String>,
@@ -166,6 +176,8 @@ pub struct Document {
     next_wait: AtomicU64,
     /// Closed because the app quits, not because the user closed the tab.
     quitting: AtomicBool,
+    /// Comments waiting for their source lookup, handled in order.
+    locator: Mutex<Option<std::sync::mpsc::Sender<Vec<FeedbackItem>>>>,
 }
 
 impl std::fmt::Debug for Document {
@@ -193,6 +205,7 @@ impl Document {
             latest_waiter: Mutex::default(),
             next_wait: AtomicU64::new(0),
             quitting: AtomicBool::new(false),
+            locator: Mutex::new(None),
         })
     }
 
@@ -505,6 +518,7 @@ impl Document {
         inner.compile_warning = None;
         inner.compile_deps.clear();
         inner.revisions.clear();
+        inner.leases.clear();
         if let Some(dir) = inner.rev_dir.take() {
             // a worker still finishing a compile cannot recreate the folder
             if std::fs::remove_dir_all(&dir).is_err() {
@@ -561,21 +575,7 @@ impl Document {
                     seq,
                     pdf,
                 });
-                while inner.revisions.len() > KEPT_REVISIONS {
-                    if let Some(old) = inner.revisions.pop_front() {
-                        let _ = std::fs::remove_file(&old.pdf);
-                    }
-                }
-                if let Some(worker) = &inner.typst {
-                    let current = worker.generation();
-                    let seqs = inner
-                        .revisions
-                        .iter()
-                        .filter(|r| r.generation == current)
-                        .map(|r| r.seq)
-                        .collect();
-                    worker.keep(seqs);
-                }
+                Self::prune_revisions(&mut inner);
                 inner.compile_error = None;
                 Some((version, inner.pdf.clone()))
             }
@@ -610,6 +610,111 @@ impl Document {
             );
         }
         self.changed();
+    }
+
+    /// Drop revisions nobody shows any more (the newest always stays; at most
+    /// [`MAX_REVISIONS`]) and tell the worker which ones to keep.
+    fn prune_revisions(inner: &mut Inner) {
+        let now = Instant::now();
+        inner
+            .leases
+            .retain(|_, (_, at)| now.duration_since(*at) < LEASE_TTL);
+        let leased: std::collections::HashSet<u64> = inner
+            .leases
+            .values()
+            .flat_map(|(v, _)| v.iter().copied())
+            .collect();
+        let newest = inner.revisions.back().map(|r| r.version);
+        let mut kept: VecDeque<Revision> = VecDeque::new();
+        for rev in inner.revisions.drain(..) {
+            if Some(rev.version) == newest || leased.contains(&rev.version) {
+                kept.push_back(rev);
+            } else {
+                let _ = std::fs::remove_file(&rev.pdf);
+            }
+        }
+        while kept.len() > MAX_REVISIONS {
+            if let Some(old) = kept.pop_front() {
+                let _ = std::fs::remove_file(&old.pdf);
+            }
+        }
+        inner.revisions = kept;
+        if let Some(worker) = &inner.typst {
+            let current = worker.generation();
+            let seqs = inner
+                .revisions
+                .iter()
+                .filter(|r| r.generation == current)
+                .map(|r| r.seq)
+                .collect();
+            worker.keep(seqs);
+        }
+    }
+
+    /// A viewer (`client`) reports the document versions it still shows.
+    pub fn set_leases(&self, client: &str, versions: Vec<u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.leases.insert(client.to_owned(), (versions, Instant::now()));
+        Self::prune_revisions(&mut inner);
+    }
+
+    /// Look up the sources of a comment's marks (blocking, bounded by [`LOCATE_BUDGET`]).
+    fn locate(&self, item: &mut FeedbackItem) {
+        let requests = std::mem::take(&mut item.locate);
+        if requests.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + LOCATE_BUDGET;
+        let mut comment_hits: Vec<SourceHit> = Vec::new();
+        let mut comment_more = 0;
+        for req in requests {
+            let Some((hits, more)) = self.lookup(item.page, &req, deadline) else {
+                continue;
+            };
+            match req.shape.and_then(|i| item.shapes.get_mut(i)) {
+                Some(shape) => {
+                    for hit in hits {
+                        if !shape.source.contains(&hit) {
+                            shape.source.push(hit);
+                        }
+                    }
+                }
+                None if req.shape.is_none() => {
+                    comment_more += more;
+                    for hit in hits {
+                        let dup = comment_hits.iter().any(|h| {
+                            h.file == hit.file && h.line_start == hit.line_start && h.line_end == hit.line_end
+                        });
+                        if !dup {
+                            comment_hits.push(hit);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        let extra = comment_hits.len().saturating_sub(MAX_SOURCES);
+        comment_hits.truncate(MAX_SOURCES);
+        item.source = comment_hits;
+        item.source_more = comment_more + u32::try_from(extra).unwrap_or(u32::MAX);
+    }
+
+    fn lookup(&self, page: u32, req: &LocateRequest, deadline: Instant) -> Option<(Vec<SourceHit>, u32)> {
+        let (worker, generation, seq) = {
+            let inner = self.inner.lock().unwrap();
+            // only the revision the user actually saw – never "the newest"
+            let rev = inner.revisions.iter().find(|r| r.version == req.revision)?;
+            (inner.typst.as_ref()?.handle(), rev.generation, rev.seq)
+        };
+        let ask = |query: &crate::compiler::protocol::Query| {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            worker.map(generation, seq, page, req.aspect, query.clone(), left)
+        };
+        let found = ask(&req.query)?;
+        match &req.fallback {
+            Some(fallback) if found.0.is_empty() => ask(fallback),
+            _ => Some(found),
+        }
     }
 
     /// Whether every file the last compile read still has the content it read.
@@ -647,10 +752,36 @@ impl Document {
         self.inner.lock().unwrap().compile_error.clone()
     }
 
-    /// Queue comments from the UI.
-    pub fn submit(&self, items: Vec<FeedbackItem>) {
-        self.feedback.push(items);
-        self.changed();
+    /// Queue comments from the UI. For a compiled document their sources are
+    /// looked up first, on one thread per document so the order stays.
+    pub fn submit(self: &Arc<Self>, items: Vec<FeedbackItem>) {
+        let compiled = self.inner.lock().unwrap().typst.is_some();
+        if !compiled {
+            let mut items = items;
+            for item in &mut items {
+                item.locate.clear();
+            }
+            self.feedback.push(items);
+            self.changed();
+            return;
+        }
+        let mut locator = self.locator.lock().unwrap();
+        let tx = locator.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<FeedbackItem>>();
+            let doc = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                while let Ok(mut items) = rx.recv() {
+                    let Some(doc) = doc.upgrade() else { return };
+                    for item in &mut items {
+                        doc.locate(item);
+                    }
+                    doc.feedback.push(items);
+                    doc.changed();
+                }
+            });
+            tx
+        });
+        let _ = tx.send(items);
     }
 
     /// Block until the user sends feedback, `timeout` elapses, the tab is
@@ -747,6 +878,8 @@ impl Document {
             Self::stop_typst(&mut inner);
             inner.watcher = None;
         }
+        // ends the locator thread once it has handled what is queued
+        self.locator.lock().unwrap().take();
         let (lock, cv) = &*self.reload;
         lock.lock().unwrap().stopped = true;
         cv.notify_all();
@@ -902,6 +1035,7 @@ mod tests {
         let main = root.join("main.typ");
         doc.open(&main, DocKind::Typst, None).unwrap();
         let v1 = doc.status().version;
+        doc.set_leases("desktop", vec![v1]); // the viewer still shows it
         let one = doc.pdf_bytes(Some(v1)).unwrap();
         assert!(one.starts_with(b"%PDF"));
         assert_eq!(
@@ -938,6 +1072,75 @@ mod tests {
             "{} still exists",
             rev_dir.display()
         );
+    }
+
+    fn located(id: &str, revision: u64) -> FeedbackItem {
+        let mut it = item(id);
+        it.kind = crate::feedback::FeedbackKind::Area;
+        it.page = 1;
+        it.locate = vec![LocateRequest {
+            revision,
+            aspect: None,
+            shape: None,
+            query: crate::compiler::protocol::Query::Area {
+                rect: [0.0, 0.0, 1.0, 1.0],
+                largest: false,
+            },
+            fallback: None,
+        }];
+        it
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn comments_get_sources_and_keep_their_order() {
+        let (doc, _, _dir, root) = typst_doc(&[
+            ("main.typ", "= Title\n#include \"part.typ\"\n"),
+            ("part.typ", "Some words in the part.\n"),
+        ]);
+        tokio::task::block_in_place(|| doc.open(&root.join("main.typ"), DocKind::Typst, None)).unwrap();
+        let v = doc.status().version;
+        doc.submit(vec![located("c1", v)]);
+        doc.submit(vec![item("c2")]);
+        doc.submit(vec![located("c3", v + 100)]); // a version nobody has: no source
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.extend(
+                doc.wait_for_feedback(Duration::from_secs(10), &tokio::sync::Notify::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            got.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["c1", "c2", "c3"]
+        );
+        let files: Vec<&str> = got[0].source.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(files, ["main.typ", "part.typ"], "{:?}", got[0].source);
+        assert_eq!(got[0].source[1].line_start, 1);
+        assert!(got[2].source.is_empty());
+        doc.close();
+    }
+
+    #[test]
+    fn leased_revisions_survive_newer_compiles() {
+        let (doc, _, _dir, root) = typst_doc(&[("main.typ", "= One")]);
+        let main = root.join("main.typ");
+        doc.open(&main, DocKind::Typst, None).unwrap();
+        let v1 = doc.status().version;
+        doc.set_leases("desktop", vec![v1]);
+        for i in 0..4 {
+            std::thread::sleep(Duration::from_millis(150));
+            let before = doc.status().version;
+            std::fs::write(&main, format!("= Version {i}")).unwrap();
+            assert!(wait_until(|| doc.status().version > before));
+        }
+        assert!(doc.pdf_bytes(Some(v1)).is_ok(), "leased version is kept");
+        let unleased = v1 + 1;
+        assert!(
+            doc.pdf_bytes(Some(unleased)).is_err(),
+            "unleased old version is dropped"
+        );
+        doc.close();
     }
 
     #[tokio::test]

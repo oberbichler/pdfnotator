@@ -3,10 +3,12 @@
  * text opens the composer right away with the cursor in the input field —
  * comment, replace or delete without an extra click.
  */
+
 import { commitDraft } from "../actions";
 import { t } from "../i18n";
 import { type CommentDraft, type ComposerMode, normalizeQuote } from "../lib/comments";
 import { mergeLineRects, type NRect, normalizeBox } from "../lib/geometry";
+import { locateFor } from "../lib/locate";
 import { contextAround } from "../lib/search";
 import { nextCommentId, state } from "../store";
 import type { PageView, Viewer } from "../viewer";
@@ -71,6 +73,7 @@ export function selectionAction(action: ComposerMode = "comment"): void {
     quote,
     rects,
     context: selectionContext(pv, range, sel.toString()),
+    locate: locateFor(pv.textVersion, pv.w / pv.h, { kind: "text", rects: lineBoxes }),
   };
 
   if (action === "delete") {
