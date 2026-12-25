@@ -91,11 +91,15 @@ fn reveal_command(path: &std::path::Path, how: Reveal) -> std::process::Command 
 
 /// Raw bytes of a document's PDF (sent as binary IPC payload).
 #[tauri::command]
-pub async fn read_pdf(session: SessionState<'_>, doc: DocId) -> Result<tauri::ipc::Response, String> {
-    let path = self::doc(&session, doc)?.pdf().ok_or("document has no PDF yet")?;
-    let bytes = tokio::fs::read(&path)
+pub async fn read_pdf(
+    session: SessionState<'_>,
+    doc: DocId,
+    version: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    let doc = self::doc(&session, doc)?;
+    let bytes = tokio::task::spawn_blocking(move || doc.pdf_bytes(version))
         .await
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -120,6 +124,14 @@ pub fn submit_feedback(
 pub fn set_view(session: SessionState<'_>, doc: DocId, page: u32, page_count: u32) {
     if let Some(d) = session.document(doc) {
         d.set_view(page, page_count);
+    }
+}
+
+/// Document versions this viewer still shows (keeps them for source lookups).
+#[tauri::command]
+pub fn set_leases(session: SessionState<'_>, doc: DocId, client: String, versions: Vec<u64>) {
+    if let Some(d) = session.document(doc) {
+        d.set_leases(&client, versions);
     }
 }
 

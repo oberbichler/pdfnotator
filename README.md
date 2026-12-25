@@ -19,17 +19,16 @@
 
 ## Quick start
 
-1. **Install** PDFnotator from the [latest release](../../releases/latest) and [Typst](https://github.com/typst/typst#installation)
-   (macOS 13 or later, Windows, Linux).
+1. **Install** PDFnotator from the [latest release](../../releases/latest) (macOS 13 or later, Windows, Linux).
+   Typst is built in – no separate installation needed.
 
    ```sh
    # macOS (Homebrew)
    brew install --cask oberbichler/tap/pdfnotator
-   brew install typst
 
    # Windows (Scoop)
    scoop bucket add oberbichler https://github.com/oberbichler/scoop-bucket
-   scoop install oberbichler/pdfnotator main/typst
+   scoop install oberbichler/pdfnotator
    ```
 
 2. **Connect your agent once** – click the agent chip in the title bar and copy the ready-made command, or paste
@@ -104,19 +103,19 @@ restarts the app and reopens the document.
 <details>
 <summary>MCP tools</summary>
 
-| Tool                                 | Purpose                                                                       |
-| ------------------------------------ | ----------------------------------------------------------------------------- |
-| `open_pdf(path, root?)`              | Open a `.typ` (compiled via `typst watch`) or `.pdf`                          |
-| `wait_for_feedback(path)`            | Wait until the user comments; compact: quote, page, comment, small screenshot |
-| `get_comments(path, ids)`            | On demand: full quote, surrounding page text, full-resolution screenshot      |
-| `reply(path, message, resolved_ids)` | Answer in the viewer, mark comments done, report compile errors               |
-| `viewer_status(path?)`               | Document, compile status, current page, all open documents                    |
+| Tool                                 | Purpose                                                                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `open_pdf(path, root?)`              | Open a `.typ` (compiled on every save) or `.pdf`                                                                 |
+| `wait_for_feedback(path)`            | Wait until the user comments; compact: quote, page, comment, small screenshot and – for Typst – the source lines |
+| `get_comments(path, ids)`            | On demand: full quote, surrounding page text, full-resolution screenshot                                         |
+| `reply(path, message, resolved_ids)` | Answer in the viewer, mark comments done, report compile errors                                                  |
+| `viewer_status(path?)`               | Document, compile status, current page, all open documents                                                       |
 
 Calls are routed by `path`, so several chats can work on different documents through one MCP server. Also
 available via streamable HTTP at `http://127.0.0.1:4747/mcp`. Speaks MCP 2024-11-05 to 2026-07-28.
 
-Environment: `PDFNOTATOR_PORT` (HTTP port, default 4747), `PDFNOTATOR_TYPST` (typst binary),
-`PDFNOTATOR_REMOTE=1` (share with tablets on start and print the pairing URL), `PDFNOTATOR_REMOTE_PORT`
+Environment: `PDFNOTATOR_PORT` (HTTP port, default 4747), `TYPST_FONT_PATHS`, `TYPST_PACKAGE_PATH`,
+`TYPST_PACKAGE_CACHE_PATH` (as in the Typst CLI), `PDFNOTATOR_REMOTE=1` (share with tablets on start and print the pairing URL), `PDFNOTATOR_REMOTE_PORT`
 (default 4748).
 
 </details>

@@ -2,10 +2,12 @@
  * Floating composer for a new comment, with three modes:
  * comment (free text), replace (edit the quoted text) and delete.
  */
+
 import { commitDraft } from "../actions";
 import { type MessageKey, onLocaleChange, t } from "../i18n";
 import { type CommentDraft, type ComposerMode, composeInstruction, type Screenshot } from "../lib/comments";
 import { clamp } from "../lib/geometry";
+import { revisionsOf } from "../lib/locate";
 import { state, subscribe } from "../store";
 import { autoGrow, byId, h } from "./dom";
 import { icon } from "./icons";
@@ -48,6 +50,11 @@ const modeButtons = () => [...root.querySelectorAll<HTMLButtonElement>("#cmp-mod
 export function hasUnsavedText(): boolean {
   const text = input?.value.trim() ?? "";
   return text !== "" && !(mode === "replace" && text === quote.trim());
+}
+
+/** Document versions the comment being written needs for its source lookup. */
+export function composerRevisions(): number[] {
+  return revisionsOf(draft?.locate);
 }
 
 export function isComposerOpen(): boolean {

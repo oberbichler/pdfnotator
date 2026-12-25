@@ -13,6 +13,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openDocument } from "./actions";
 import { backend, isDesktop, on, onRemoteConnection, type ServerStatus } from "./backend";
 import { t } from "./i18n";
+import { revisionsOf } from "./lib/locate";
 import {
   activate,
   activeDoc,
@@ -26,7 +27,7 @@ import {
   subscribe,
 } from "./store";
 import { attachAreaTool } from "./ui/area-tool";
-import { closeComposer, initComposer } from "./ui/composer";
+import { closeComposer, composerRevisions, initComposer } from "./ui/composer";
 import { initDock, showScale } from "./ui/dock";
 import { byId, isMac, shortcut } from "./ui/dom";
 import { hydrateIcons } from "./ui/icons";
@@ -39,7 +40,13 @@ import { initResize } from "./ui/resize";
 import { initSearch } from "./ui/search";
 import { initSelection, isSelecting } from "./ui/selection";
 import { initSidebar } from "./ui/sidebar";
-import { attachSketchTool, clearSketch, initSketchTool, syncSketchLayout } from "./ui/sketch-tool";
+import {
+  attachSketchTool,
+  clearSketch,
+  initSketchTool,
+  sketchRevisions,
+  syncSketchLayout,
+} from "./ui/sketch-tool";
 import { initStatus, setExecutable } from "./ui/status";
 import { initTablet } from "./ui/tablet";
 import { initTabs, pulseActiveTab } from "./ui/tabs";
@@ -135,20 +142,53 @@ initKeyboard(viewer, () => void pickFile());
 const MAX_LOAD_ATTEMPTS = 10;
 let loadGeneration = 0;
 
+// ---------- revisions in use ----------
+
+/** Tells the viewers apart: a tablet tab has its own id. */
+const LEASE_CLIENT = isDesktop ? "desktop" : Math.random().toString(36).slice(2);
+/** Re-reported this often; the backend forgets a report after two minutes. */
+const LEASE_INTERVAL_MS = 30_000;
+let leaseKey = "";
+
+/**
+ * Report the document versions this viewer still needs: what the pages show
+ * and what open comments were made on, so their source lookups find them.
+ */
+function reportLeases(force = false): void {
+  const doc = loadedDocId;
+  if (doc === null) return;
+  const versions = new Set([...viewer.shownVersions(), ...composerRevisions(), ...sketchRevisions()]);
+  for (const c of docById(doc)?.comments ?? []) {
+    if (c.status === "draft" || c.status === "sent") for (const v of revisionsOf(c.locate)) versions.add(v);
+  }
+  const list = [...versions].sort((a, b) => a - b);
+  const key = `${doc}:${list.join(",")}`;
+  if (!force && key === leaseKey) return;
+  leaseKey = key;
+  backend.setLeases(doc, LEASE_CLIENT, list).catch(() => {});
+}
+window.setInterval(() => reportLeases(true), LEASE_INTERVAL_MS);
+subscribe(() => reportLeases());
+
 /** Load a document's PDF into the viewer. Retries quietly: the compiler may still be writing it. */
 async function loadDocument(id: number, isReload: boolean, targetVersion?: number): Promise<void> {
   const generation = ++loadGeneration;
   for (let attempt = 1; attempt <= MAX_LOAD_ATTEMPTS; attempt++) {
+    // the backend returns exactly this version of a compiled document; a retry
+    // takes the newest one (an old version may have been dropped meanwhile)
+    const version = attempt === 1 ? (targetVersion ?? docById(id)?.version) : docById(id)?.version;
     try {
-      const data = await backend.readPdf(id);
+      const data = await backend.readPdf(id, version);
       if (generation !== loadGeneration || shownDoc !== id) return;
-      await viewer.load(data, isReload, isReload ? null : docById(id)?.view);
+      await viewer.load(data, isReload, isReload ? null : docById(id)?.view, version ?? 0);
       if (generation !== loadGeneration || shownDoc !== id) return;
       loadedDocId = id;
-      loadedVersion = targetVersion ?? docById(id)?.version ?? loadedVersion;
+      loadedVersion = version ?? loadedVersion;
       document.body.classList.add("has-doc");
       renderMarks(viewer, state, true);
       if (isReload) pulseActiveTab();
+      // pages switch to the new version as they finish rendering
+      window.setTimeout(() => reportLeases(), 1500);
       return;
     } catch (error) {
       if (generation !== loadGeneration) return;

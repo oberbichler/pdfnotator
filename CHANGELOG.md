@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Comments on a Typst document tell the agent where in the source the marked text, area or sketch shape comes from
+  (`Source: chapter.typ:12–14 – "…"`), including included files. Text that Typst generates (numbering, `#lorem`,
+  a bibliography) points at the call that produced it, text shown twice (table of contents, running header) is marked
+  as such, and package internals point the agent at the call in your document. The lookup uses exactly the version
+  the user saw when marking, even if the document recompiled meanwhile.
+- Source lines follow the agent's own edits: when a comment is fetched (or looked up again with `get_comments`),
+  its lines are given as they are now – unchanged, `moved` (with the old lines), `edited` or `deleted` since the
+  comment. Where repeated lines make the position ambiguous, pdfnotator says so instead of guessing.
+
+### Changed
+
+- Typst is built in: `.typ` files compile without a separate Typst installation (Typst 0.15.1), and a little
+  faster than with `typst watch`. Packages, fonts and the `TYPST_FONT_PATHS` / `TYPST_PACKAGE_PATH` /
+  `TYPST_PACKAGE_CACHE_PATH` variables work as in the Typst CLI.
+- Compiling runs in a separate process per document: a crash or a compile that never ends no longer affects the
+  app, it is reported and the next save tries again.
+- Compile errors are one line each (`file:line:col: error: …`) and include the file of an included source; compile
+  warnings such as a missing font are reported to the agent.
+- `reply` waits for the compile that covers the agent's latest edits – also in included files – before it reports
+  whether the document compiles.
+
+### Removed
+
+- `PDFNOTATOR_TYPST` – there is no external Typst binary any more.
+
 ### Fixed
 
 - opencode 2.6 and other clients that check MCP 2026-07-28 list results strictly can use pdfnotator again: tool,

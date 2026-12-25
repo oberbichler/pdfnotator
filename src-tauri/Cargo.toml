@@ -6,7 +6,7 @@ authors = ["Thomas Oberbichler"]
 license = "ISC"
 # repository = "https://github.com/<owner>/pdfnotator"  # set before publishing
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 
 [lib]
 name = "pdfnotator_lib"
@@ -25,11 +25,17 @@ notify = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
-ureq = { version = "3", default-features = false, features = ["json"] }
+similar = "3"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 uuid = { version = "1", features = ["v4"] }
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 local-ip-address = "0.6.13"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
+typst = "0.15.1"
+typst-pdf = "0.15.1"
+typst-kit = { version = "0.15.1", default-features = false, features = ["embedded-fonts", "scan-fonts", "system-files", "system-packages", "universe-packages", "datetime"] }
+typst-layout = "0.15.1"
+comemo = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
@@ -56,3 +62,27 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Typst is far slower without full optimisation; the app itself stays small
+[profile.release.package]
+typst.opt-level = 3
+typst-library.opt-level = 3
+typst-layout.opt-level = 3
+typst-realize.opt-level = 3
+typst-eval.opt-level = 3
+typst-syntax.opt-level = 3
+typst-pdf.opt-level = 3
+typst-utils.opt-level = 3
+comemo.opt-level = 3
+krilla.opt-level = 3
+rustybuzz.opt-level = 3
+ttf-parser.opt-level = 3
+skrifa.opt-level = 3
+read-fonts.opt-level = 3
+hayro-syntax.opt-level = 3
+wasmi.opt-level = 3
+icu_segmenter.opt-level = 3
+
+# compiling documents in debug builds and tests would be painfully slow
+[profile.dev.package."*"]
+opt-level = 2

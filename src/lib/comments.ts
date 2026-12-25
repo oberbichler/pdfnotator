@@ -1,6 +1,7 @@
 /** Comment model and the rules that turn user input into agent instructions. */
 import { t } from "../i18n";
 import type { NRect } from "./geometry";
+import type { LocateRequest } from "./locate";
 import type { Measure, Scale } from "./measure";
 import type { Shape, ShapePayload } from "./sketch";
 
@@ -38,6 +39,8 @@ export interface Comment {
   measureInfo?: string[];
   /** Full-resolution screenshot of a sketch's region without the sketch. */
   clean?: string;
+  /** Source lookups for the backend (compiled documents). */
+  locate?: LocateRequest[];
   status: CommentStatus;
   createdAt: number;
 }
@@ -76,6 +79,7 @@ export interface FeedbackPayload {
   shapes: ShapePayload[];
   measurements: string[];
   clean: string | null;
+  locate: LocateRequest[];
 }
 
 export function toPayload(c: Comment): FeedbackPayload {
@@ -93,6 +97,7 @@ export function toPayload(c: Comment): FeedbackPayload {
     shapes: c.sketchInfo ?? [],
     measurements: c.measureInfo ?? [],
     clean: c.clean ?? null,
+    locate: c.locate ?? [],
   };
 }
 

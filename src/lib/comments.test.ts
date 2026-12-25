@@ -49,6 +49,7 @@ describe("comments", () => {
       shapes: [],
       measurements: [],
       clean: null,
+      locate: [],
     });
   });
 

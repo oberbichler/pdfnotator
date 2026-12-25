@@ -26,7 +26,7 @@ const FAST_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const NOTIFY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const NOTIFY_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default TTL for tracked MCP tasks in the bridge if the viewer did not specify `ttlMs`.
-const DEFAULT_TASK_TTL: Duration = Duration::from_secs(20 * 60);
+const DEFAULT_TASK_TTL: Duration = Duration::from_mins(20);
 /// How often a running tool call reports progress (when the client asked for
 /// it): clients that reset their timeout on progress keep long waits alive.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
@@ -720,7 +720,10 @@ fn launch_viewer() -> Result<(), String> {
         // LaunchServices does not inherit our environment; forward the settings explicitly
         for var in [
             "PDFNOTATOR_PORT",
-            "PDFNOTATOR_TYPST",
+            "TYPST_FONT_PATHS",
+            "TYPST_IGNORE_SYSTEM_FONTS",
+            "TYPST_PACKAGE_PATH",
+            "TYPST_PACKAGE_CACHE_PATH",
             "PDFNOTATOR_REMOTE",
             "PDFNOTATOR_REMOTE_PORT",
         ] {

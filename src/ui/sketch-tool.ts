@@ -3,9 +3,11 @@
  * comment. The comment carries a screenshot with the sketch, the region
  * without it, and a description of each shape (text it touches, size in mm).
  */
+
 import { t } from "../i18n";
 import type { CommentDraft } from "../lib/comments";
 import { clamp } from "../lib/geometry";
+import { locateShapes } from "../lib/locate";
 import {
   describeShapes,
   extendShape,
@@ -109,6 +111,11 @@ function measure(label: string): number {
 }
 
 /** A sketch is waiting for its comment. */
+/** Document versions the sketch in progress was drawn on. */
+export function sketchRevisions(): number[] {
+  return (pending?.shapes ?? []).flatMap((s) => (s.revision ? [s.revision] : []));
+}
+
 export function hasSketch(): boolean {
   if (pending && !pending.layer.isConnected) clearSketch(); // the page was re-created
   return !!pending?.shapes.length;
@@ -283,7 +290,7 @@ export function beginShape(pv: PageView, p: Point): void {
   commitNote();
   sketchOn(pv);
   if (!pending) return;
-  current = { type: state.shape, points: [p] };
+  current = { type: state.shape, points: [p], revision: pv.canvasVersion };
   pending.shapes.push(current);
   const page = pageSize(pending.pv);
   pending.layer.setAttribute("viewBox", `0 0 ${page.w} ${page.h}`);
@@ -415,6 +422,7 @@ export function commentSketch(initialText = ""): boolean {
     sketch: shapes,
     sketchInfo: describeShapes(shapes, page, (r) => textInRect(pv, r, true)),
     imagePromise,
+    locate: locateShapes(shapes, pv.w / pv.h),
   };
   const box = pv.el.getBoundingClientRect();
   const anchor = new DOMRect(
