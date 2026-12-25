@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-25
+
 ### Fixed
 
 - MCP 2026-07-28 conformance, checked against the official schema in the tests:
@@ -283,7 +285,8 @@ All notable changes to this project are documented here. The format is based on
 - User interface in all 24 official EU languages.
 - File associations for `.typ` and `.pdf`, single-instance hand-over from the command line.
 
-[Unreleased]: ../../compare/v0.11.0...HEAD
+[Unreleased]: ../../compare/v0.11.1...HEAD
+[0.11.1]: ../../compare/v0.11.0...v0.11.1
 [0.11.0]: ../../compare/v0.10.0...v0.11.0
 [0.10.0]: ../../compare/v0.9.1...v0.10.0
 [0.9.1]: ../../compare/v0.9.0...v0.9.1
