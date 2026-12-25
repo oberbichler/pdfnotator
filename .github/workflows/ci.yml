@@ -79,3 +79,5 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri
+          # quick-xml via Typst's citationberg – see src-tauri/.cargo/audit.toml
+          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195
