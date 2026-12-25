@@ -35,7 +35,7 @@ pub type Requeue = Box<dyn FnOnce() + Send>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cancel {
     Cancelled,
-    /// Completed (or cancelled) before: a terminal task cannot be cancelled.
+    /// Completed (or cancelled) before; acknowledged, but nothing changes.
     Finished,
     Unknown,
 }
@@ -190,6 +190,12 @@ impl Tasks {
                 Some(e) if matches!(e.state, State::Working) => {
                     e.state = State::Completed(result);
                     e.updated = SystemTime::now();
+                    if requeue.is_some() {
+                        // its comments go back after `UNFETCHED` (`release_unfetched`):
+                        // announce that end instead of the longer default
+                        let age = e.updated.duration_since(e.created).unwrap_or_default();
+                        e.ttl = e.ttl.min(age + UNFETCHED);
+                    }
                     let settled = requeue.is_some().then(|| e.settled.clone());
                     e.undelivered = requeue;
                     (None, settled)
@@ -412,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_finished_task_is_refused_but_saves_its_comments() {
+    fn cancelling_a_finished_task_changes_nothing_but_saves_its_comments() {
         let tasks = Tasks::default();
         let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();

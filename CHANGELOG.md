@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP 2026-07-28 conformance, checked against the official schema in the tests:
+  - Results the bridge builds itself (viewer closed or not reachable) carry `resultType`, so strict clients such as
+    opencode accept them.
+  - `tasks/cancel` on a task that already finished is acknowledged instead of answered with an error.
+  - A finished task announces when it really expires: if its comments go back to the queue after a minute, its
+    `ttlMs` says so.
+  - Malformed requests are rejected: `"id": null`, a 2026-07-28 request without `clientCapabilities`, a call of an
+    unknown tool (`-32602` instead of a tool error).
+  - Results name the server (`io.modelcontextprotocol/serverInfo` in `_meta`).
+  - Agents talking to `http://127.0.0.1:4747/mcp` directly: `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`
+    must match the request (`-32020`), an unknown method is HTTP 404 and other protocol errors HTTP 400.
+
 ## [0.11.0] - 2026-12-25
 
 ### Added

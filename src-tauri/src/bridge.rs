@@ -385,8 +385,8 @@ impl Bridge {
             ..
         }) = tracked
         else {
-            return mcp::response(
-                req.id.clone(),
+            return mcp::reply(
+                req,
                 Err((
                     mcp::code::INVALID_PARAMS,
                     format!("task {id:?} not found (unknown or expired)"),
@@ -394,7 +394,7 @@ impl Bridge {
             );
         };
         if req.method != "tasks/get" {
-            return mcp::response(req.id.clone(), Ok(json!({ "resultType": "complete" })));
+            return mcp::reply(req, Ok(json!({ "resultType": "complete" })));
         }
         let note = if paths::closed_by_user(self.port) {
             mcp::text::closed_note(&path)
@@ -402,8 +402,8 @@ impl Bridge {
             mcp::text::quit_note(&path)
         };
         let now = mcp::tasks::rfc3339(std::time::SystemTime::now());
-        mcp::response(
-            req.id.clone(),
+        mcp::reply(
+            req,
             Ok(json!({
                 "resultType": "complete",
                 "taskId": id,
@@ -491,18 +491,24 @@ impl Bridge {
             &self.http_fast
         };
         let closed = || !reopens && paths::closed_by_user(self.port);
+        // results built here get the same protocol fields as the viewer's (`resultType`, …)
+        let tool_result = |id: Value, text: String, is_error: bool| {
+            let req = Request {
+                id,
+                method: "tools/call".into(),
+                params: params.clone(),
+            };
+            mcp::reply(
+                &req,
+                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })),
+            )
+        };
         let closed_result = |id: Value| {
             let path = params
                 .pointer("/arguments/path")
                 .and_then(Value::as_str)
                 .unwrap_or("the document");
-            mcp::response(
-                id,
-                Ok(json!({
-                    "content": [{ "type": "text", "text": mcp::text::closed_note(path) }],
-                    "isError": false
-                })),
-            )
+            tool_result(id, mcp::text::closed_note(path), false)
         };
         // Fast path: post directly over the pooled HTTP/1.1 keep-alive connection.
         // Only launch the viewer if nothing is listening on the port yet.
@@ -535,15 +541,7 @@ impl Bridge {
                 }
             }
         };
-        result.unwrap_or_else(|e| {
-            mcp::response(
-                id,
-                Ok(json!({
-                    "content": [{ "type": "text", "text": format!("pdfnotator viewer not reachable: {e}") }],
-                    "isError": true
-                })),
-            )
-        })
+        result.unwrap_or_else(|e| tool_result(id, format!("pdfnotator viewer not reachable: {e}"), true))
     }
 
     fn post(&self, agent: &ureq::Agent, body: &str) -> Result<Value, PostError> {
