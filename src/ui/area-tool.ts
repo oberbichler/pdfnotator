@@ -1,6 +1,8 @@
 /** Rectangle tool: drag a region on a page to comment on it with a screenshot. */
+
 import { t } from "../i18n";
 import { clamp, isTiny, type NRect, rectFromPoints } from "../lib/geometry";
+import { locateFor } from "../lib/locate";
 import { touchedWords } from "../lib/sketch";
 import { nextCommentId, state } from "../store";
 import type { PageView, Viewer } from "../viewer";
@@ -12,6 +14,7 @@ export function attachAreaTool(viewer: Viewer, pv: PageView): void {
   const overlay = pv.overlay;
   let start: [number, number] | null = null;
   let band: HTMLDivElement | null = null;
+  let startRevision = 0;
 
   const toPage = (e: PointerEvent): [number, number] => {
     const r = pv.el.getBoundingClientRect();
@@ -25,6 +28,7 @@ export function attachAreaTool(viewer: Viewer, pv: PageView): void {
     closeComposer();
     overlay.setPointerCapture(e.pointerId);
     start = toPage(e);
+    startRevision = pv.canvasVersion;
     band = h("div", "band");
     overlay.append(band);
     placeRect(band, [start[0], start[1], 0, 0]);
@@ -44,14 +48,20 @@ export function attachAreaTool(viewer: Viewer, pv: PageView): void {
       bandEl.remove();
       return;
     }
-    commentArea(viewer, pv, rect, bandEl);
+    commentArea(viewer, pv, rect, bandEl, startRevision);
   };
   overlay.addEventListener("pointerup", finish);
   overlay.addEventListener("pointercancel", finish);
 }
 
 /** Open the composer for an area comment on `rect` (the `band` is removed when it closes). */
-export function commentArea(viewer: Viewer, pv: PageView, rect: NRect, band: HTMLElement): void {
+export function commentArea(
+  viewer: Viewer,
+  pv: PageView,
+  rect: NRect,
+  band: HTMLElement,
+  revision = pv.canvasVersion,
+): void {
   const imagePromise = viewer.captureRegion(pv.index, rect);
   const draft = {
     id: nextCommentId(),
@@ -60,6 +70,7 @@ export function commentArea(viewer: Viewer, pv: PageView, rect: NRect, band: HTM
     rect,
     areaText: textInRect(pv, rect),
     imagePromise,
+    locate: locateFor(revision, pv.w / pv.h, { kind: "area", rect }),
   };
   openComposer(band.getBoundingClientRect(), draft, {
     label: t("composer.area", { page: draft.page }),

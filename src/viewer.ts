@@ -28,6 +28,10 @@ export interface PageView {
   renderingKey: string;
   task: RenderTask | null;
   pendingText: HTMLDivElement | null; // text layer waiting to be swapped in
+  /** Document version of the canvas and of the text layer shown (0 = unknown). */
+  canvasVersion: number;
+  textVersion: number;
+  pendingTextVersion: number;
   lastTouched: number;
 }
 
@@ -80,6 +84,7 @@ interface DocHandle {
   doc: PDFDocumentProxy;
   refs: number;
   disposed: boolean;
+  version: number;
 }
 
 export class Viewer {
@@ -191,7 +196,7 @@ export class Viewer {
   }
 
   /** Load a PDF. On reload the visible pages are re-rendered off-screen and swapped in place. */
-  async load(data: Uint8Array, isReload: boolean, restore?: ViewState | null): Promise<void> {
+  async load(data: Uint8Array, isReload: boolean, restore?: ViewState | null, version = 0): Promise<void> {
     const gen = ++this.loadGen;
     const doc = await pdfjs.getDocument({ data, worker: this.worker }).promise;
     if (gen !== this.loadGen) {
@@ -215,7 +220,7 @@ export class Viewer {
     const anchor = isReload && sizesChanged ? this.captureAnchor() : null;
 
     const oldHandle = this.handle;
-    this.handle = { doc, refs: 0, disposed: false };
+    this.handle = { doc, refs: 0, disposed: false, version };
     this.doc = doc;
     this.docKey++;
 
@@ -298,6 +303,9 @@ export class Viewer {
       renderingKey: "",
       task: null,
       pendingText: null,
+      canvasVersion: 0,
+      textVersion: 0,
+      pendingTextVersion: 0,
       lastTouched: 0,
     };
     this.pageByEl.set(el, pv);
@@ -589,7 +597,9 @@ export class Viewer {
           pv.el.prepend(canvas);
         }
         pv.canvas = canvas;
+        pv.canvasVersion = h.version;
         pv.pendingText = tl;
+        pv.pendingTextVersion = h.version;
         this.flushTextSwap(pv);
         pv.renderedKey = key;
       });
@@ -609,6 +619,7 @@ export class Viewer {
       if (p.textLayer) p.textLayer.replaceWith(p.pendingText);
       else p.overlay.before(p.pendingText);
       p.textLayer = p.pendingText;
+      p.textVersion = p.pendingTextVersion;
       p.pendingText = null;
       this.hooks.onTextLayer?.(p);
     }
@@ -666,6 +677,16 @@ export class Viewer {
       };
       return Promise.all(raw.map(resolve));
     });
+  }
+
+  /** Document versions the rendered pages show (kept by the backend for source lookups). */
+  shownVersions(): number[] {
+    const out = new Set<number>();
+    for (const pv of this.pages) {
+      if (pv.canvas && pv.canvasVersion) out.add(pv.canvasVersion);
+      if (pv.textLayer && pv.textVersion) out.add(pv.textVersion);
+    }
+    return [...out];
   }
 
   /** Render a small preview of a page into a new canvas `cssWidth` px wide. */

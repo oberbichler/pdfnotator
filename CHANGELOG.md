@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Comments on a Typst document tell the agent where in the source the marked text, area or sketch shape comes from
+  (`Source: chapter.typ:12–14 – "…"`), including included files. Text that Typst generates (numbering, `#lorem`,
+  a bibliography) points at the call that produced it, text shown twice (table of contents, running header) is marked
+  as such, and package internals point the agent at the call in your document. The lookup uses exactly the version
+  the user saw when marking, even if the document recompiled meanwhile.
+
 ### Changed
 
 - Typst is built in: `.typ` files compile without a separate Typst installation (Typst 0.15.1), and a little

@@ -16,6 +16,8 @@ export interface Shape {
   points: Point[];
   /** Typed note (text shapes). */
   label?: string;
+  /** Document version the shape was drawn on. */
+  revision?: number;
 }
 
 /** Page size in PDF points. */

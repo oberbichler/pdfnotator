@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::protocol::{Dep, Event, Request, recv, send};
+use super::protocol::{Dep, Event, MapRequest, Query, Request, SourceHit, recv, send};
 
 /// A compile running longer than this is reported as slow.
 const SLOW_AFTER: Duration = Duration::from_secs(30);
@@ -96,6 +96,9 @@ struct State {
     last_deps: Vec<PathBuf>,
     restarts: VecDeque<Instant>,
     stopped: bool,
+    /// Mapping requests waiting for their answer.
+    pending_maps: std::collections::HashMap<u64, std::sync::mpsc::Sender<(Vec<SourceHit>, u32)>>,
+    next_map: u64,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -142,9 +145,69 @@ impl TypstWorker {
         }
     }
 
+    /// A handle for lookups that does not own the process.
+    pub fn handle(&self) -> WorkerHandle {
+        WorkerHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Generation of the running worker instance.
     pub fn generation(&self) -> u64 {
         self.shared.state.lock().unwrap().generation
+    }
+}
+
+/// Shared access to a worker for lookups; dropping it does not stop the worker.
+#[derive(Clone)]
+pub struct WorkerHandle {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for WorkerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerHandle").finish_non_exhaustive()
+    }
+}
+
+impl WorkerHandle {
+    /// Find the source of something on `page` of compile `seq` of worker
+    /// `generation`. Blocks up to `timeout`; `None` when the worker is gone,
+    /// was restarted meanwhile or does not answer in time.
+    pub fn map(
+        &self,
+        generation: u64,
+        seq: u64,
+        page: u32,
+        aspect: Option<f64>,
+        query: Query,
+        timeout: Duration,
+    ) -> Option<(Vec<SourceHit>, u32)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.generation != generation {
+                return None;
+            }
+            st.next_map += 1;
+            let id = st.next_map;
+            st.pending_maps.insert(id, tx);
+            let req = Request::Map(MapRequest {
+                id,
+                seq,
+                page,
+                aspect,
+                query,
+            });
+            if send(st.stdin.as_mut()?, &req).is_err() {
+                st.pending_maps.remove(&id);
+                return None;
+            }
+            id
+        };
+        let answer = rx.recv_timeout(timeout).ok();
+        self.shared.state.lock().unwrap().pending_maps.remove(&id);
+        answer
     }
 }
 
@@ -184,6 +247,7 @@ fn start(shared: &Arc<Shared>, compile_now: bool) -> Result<(), String> {
         let _ = old.wait();
     }
     st.stdin = None;
+    st.pending_maps.clear();
     st.generation += 1;
     let generation = st.generation;
     st.compiling_since = None;
@@ -258,6 +322,12 @@ fn read_events(stdout: impl Read, generation: u64, shared: &Weak<Shared>) {
                 Event::Changed => {
                     if st.compiling_since.is_some() {
                         st.changed_while_compiling = true;
+                    }
+                    None
+                }
+                Event::Mapped { id, hits, more } => {
+                    if let Some(tx) = st.pending_maps.remove(&id) {
+                        let _ = tx.send((hits, more));
                     }
                     None
                 }

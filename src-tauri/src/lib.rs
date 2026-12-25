@@ -135,6 +135,7 @@ fn run_viewer(port: u16, file: Option<String>) {
             commands::read_pdf,
             commands::get_status,
             commands::submit_feedback,
+            commands::set_leases,
             commands::set_view,
             commands::app_info,
             commands::remote_start,

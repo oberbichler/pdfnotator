@@ -89,6 +89,8 @@ const remoteBackend = {
   submitFeedback: (doc: number, items: FeedbackPayload[]) => http<void>("POST", `feedback/${doc}`, items),
   setView: (doc: number, page: number, pageCount: number) =>
     http<void>("POST", `view/${doc}`, { page, pageCount }),
+  setLeases: (doc: number, client: string, versions: number[]) =>
+    http<void>("POST", `leases/${doc}`, { client, versions }),
   remoteStart: (): Promise<RemoteInfo> => Promise.reject(new Error("desktop only")),
   remoteStop: () => Promise.resolve(),
   remoteInfo: () => Promise.resolve(null as RemoteInfo | null),
@@ -105,6 +107,8 @@ const desktopBackend: typeof remoteBackend = {
   submitFeedback: (doc: number, items: FeedbackPayload[]) => invoke<void>("submit_feedback", { doc, items }),
   setView: (doc: number, page: number, pageCount: number) =>
     invoke<void>("set_view", { doc, page, pageCount }),
+  setLeases: (doc: number, client: string, versions: number[]) =>
+    invoke<void>("set_leases", { doc, client, versions }),
   remoteStart: () => invoke<RemoteInfo>("remote_start"),
   remoteStop: () => invoke<void>("remote_stop"),
   remoteInfo: () => invoke<RemoteInfo | null>("remote_info"),

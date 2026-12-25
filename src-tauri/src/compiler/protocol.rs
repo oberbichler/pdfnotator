@@ -26,6 +26,77 @@ pub enum Request {
     },
     /// Keep only these compiles (and the newest); drop the others' PDFs.
     Keep { seqs: Vec<u64> },
+    /// Find the source of something on a page of compile `seq`.
+    Map(MapRequest),
+}
+
+/// A position query on one page of one compile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapRequest {
+    /// Echoed in the answer.
+    pub id: u64,
+    pub seq: u64,
+    /// 1-based.
+    pub page: u32,
+    /// Width / height of the page as the viewer showed it; a mismatch means
+    /// the viewer showed something else and nothing is reported.
+    #[serde(default)]
+    pub aspect: Option<f64>,
+    pub query: Query,
+}
+
+/// Coordinates are normalised to the page (0..1, top-left origin).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Query {
+    /// Line boxes of a text selection.
+    Text { rects: Vec<[f64; 4]> },
+    /// What lies (mostly) inside a rectangle; `largest` keeps only the
+    /// biggest range (sketch shapes).
+    Area {
+        rect: [f64; 4],
+        #[serde(default)]
+        largest: bool,
+    },
+    /// What lies under a point.
+    Point { at: [f64; 2] },
+}
+
+/// How a source location relates to what the user marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RefKind {
+    /// The marked text/element comes from exactly here.
+    Exact,
+    /// Here, but the same text is shown elsewhere too (table of contents,
+    /// running header, …): the user may mean one of the copies.
+    Shared,
+    /// Produced by this code (numbering, bibliography, generated text).
+    Generated,
+    /// Inside a downloaded package: change the call in the document instead.
+    Package,
+}
+
+/// One source range found for a query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceHit {
+    pub file: String,
+    /// Absolute path of an editable file.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    pub kind: RefKind,
+    /// 1-based, inclusive.
+    pub line_start: u32,
+    pub line_end: u32,
+    /// Byte range in the file as compiled.
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// The first line of the range, trimmed.
+    pub snippet: String,
+    /// Fingerprint of the file content as compiled.
+    pub hash: u64,
 }
 
 /// A file a compilation read, with the fingerprint of the content it used.
@@ -56,6 +127,13 @@ pub enum Event {
         warnings: Vec<String>,
         #[serde(default)]
         deps: Vec<Dep>,
+    },
+    /// Answer to [`Request::Map`] (empty when nothing reliable was found).
+    Mapped {
+        id: u64,
+        hits: Vec<SourceHit>,
+        /// Ranges left out (only the first few are reported).
+        more: u32,
     },
 }
 
@@ -111,6 +189,16 @@ mod tests {
                 compile_now: true,
             },
             Request::Keep { seqs: vec![1, 2] },
+            Request::Map(MapRequest {
+                id: 4,
+                seq: 2,
+                page: 1,
+                aspect: Some(0.7),
+                query: Query::Area {
+                    rect: [0.1, 0.2, 0.3, 0.4],
+                    largest: true,
+                },
+            }),
         ];
         let evs = vec![
             Event::Compiling,
@@ -126,6 +214,21 @@ mod tests {
                     hash: 7,
                 }],
             },
+            Event::Mapped {
+                id: 4,
+                hits: vec![SourceHit {
+                    file: "a.typ".into(),
+                    path: Some("/p/a.typ".into()),
+                    kind: RefKind::Exact,
+                    line_start: 3,
+                    line_end: 4,
+                    byte_start: 10,
+                    byte_end: 20,
+                    snippet: "Hello".into(),
+                    hash: 9,
+                }],
+                more: 0,
+            },
         ];
         let mut buf = Vec::new();
         for r in &reqs {
@@ -134,7 +237,7 @@ mod tests {
         for e in &evs {
             send(&mut buf, e).unwrap();
         }
-        assert_eq!(buf.iter().filter(|&&b| b == b'\n').count(), 5);
+        assert_eq!(buf.iter().filter(|&&b| b == b'\n').count(), 7);
         let mut input = std::io::Cursor::new(buf);
         for r in &reqs {
             assert_eq!(&recv::<Request>(&mut input).unwrap(), r);

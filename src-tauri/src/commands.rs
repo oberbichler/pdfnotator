@@ -127,6 +127,14 @@ pub fn set_view(session: SessionState<'_>, doc: DocId, page: u32, page_count: u3
     }
 }
 
+/// Document versions this viewer still shows (keeps them for source lookups).
+#[tauri::command]
+pub fn set_leases(session: SessionState<'_>, doc: DocId, client: String, versions: Vec<u64>) {
+    if let Some(d) = session.document(doc) {
+        d.set_leases(&client, versions);
+    }
+}
+
 /// Static information for the "connect your agent" menu.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

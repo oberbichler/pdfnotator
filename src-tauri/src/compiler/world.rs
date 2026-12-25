@@ -1,5 +1,6 @@
 //! The Typst [`World`]: project files, packages, fonts and the current date.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -79,6 +80,27 @@ pub struct Compiled {
     /// Typst used (project and `@local` files only; downloaded packages are
     /// not watched).
     pub dependencies: Vec<Dep>,
+    /// The `.typ` sources of this compilation (also of packages), as Typst
+    /// read them – kept with the document for mapping positions back.
+    pub sources: Sources,
+}
+
+/// Sources of one compilation by file, with what the agent is shown for each.
+#[derive(Debug, Clone, Default)]
+pub struct Sources {
+    pub files: HashMap<FileId, SourceFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    pub source: Source,
+    /// Relative to the root for project files, absolute for `@local`
+    /// packages, `@ns/name:version/file` for other packages.
+    pub display: String,
+    /// Absolute path of an editable file (project or `@local`).
+    pub path: Option<PathBuf>,
+    /// From a downloaded package: not to be edited.
+    pub package: bool,
 }
 
 /// Most diagnostics reported per compile.
@@ -118,12 +140,14 @@ impl ProjectWorld {
             ),
         };
         let dependencies = self.dependencies();
+        let sources = self.sources();
         comemo::evict(10);
         Compiled {
             document,
             errors,
             warnings,
             dependencies,
+            sources,
         }
     }
 
@@ -168,6 +192,43 @@ impl ProjectWorld {
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup_by(|a, b| a.path == b.path);
         out
+    }
+
+    fn sources(&mut self) -> Sources {
+        let ids: Vec<FileId> = {
+            let (_, ids) = self.files.dependencies();
+            ids.filter(|id| {
+                id.vpath()
+                    .get_without_slash()
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+            })
+            .collect()
+        };
+        let files = ids
+            .into_iter()
+            .filter_map(|id| {
+                let source = self.files.source(id).ok()?;
+                let local = matches!(id.root(), VirtualRoot::Package(spec) if spec.namespace == "local");
+                let package = matches!(id.root(), VirtualRoot::Package(_)) && !local;
+                let path = (!package).then(|| self.path_of(id)).flatten();
+                let display = match (&path, local) {
+                    (Some(p), true) => p.display().to_string(),
+                    _ => Self::display_path(id),
+                };
+                Some((
+                    id,
+                    SourceFile {
+                        source,
+                        display,
+                        path,
+                        package,
+                    },
+                ))
+            })
+            .collect();
+        Sources { files }
     }
 
     /// `file:line:col: error: message` plus indented `hint:` lines.
