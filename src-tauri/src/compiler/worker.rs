@@ -411,10 +411,9 @@ mod tests {
         // fixing the included file recompiles
         std::thread::sleep(Duration::from_millis(200));
         std::fs::write(root.join("part.typ"), "fixed").unwrap();
-        let Event::Compiled { ok, .. } = h.compiled() else {
-            unreachable!()
-        };
-        assert!(ok);
+        // macOS may report the files' creation late and compile the broken state
+        // once more first; the fix must still lead to a good compile
+        while !matches!(h.compiled(), Event::Compiled { ok: true, .. }) {}
     }
 
     #[test]

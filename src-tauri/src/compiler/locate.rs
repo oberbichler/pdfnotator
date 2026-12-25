@@ -648,10 +648,10 @@ mod tests {
         let f = compile(&[("main.typ", "Hello world.\n")]);
         let rect = find_text(&f.rev, 0, "Hello");
         let q = Query::Text { rects: vec![rect] };
-        assert!(locate(&f.rev, 1, Some(1.5), &q).hits.is_empty());
-        assert!(locate(&f.rev, 2, None, &q).hits.is_empty());
+        assert_eq!(locate(&f.rev, 1, Some(1.5), &q).hits, Vec::new());
+        assert_eq!(locate(&f.rev, 2, None, &q).hits, Vec::new());
         let a4 = 210.0 / 297.0;
-        assert!(!locate(&f.rev, 1, Some(a4), &q).hits.is_empty());
+        assert_ne!(locate(&f.rev, 1, Some(a4), &q).hits, Vec::new());
     }
 
     #[test]
