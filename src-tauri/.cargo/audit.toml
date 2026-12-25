@@ -1,0 +1,5 @@
+[advisories]
+# quick-xml 0.38 comes in through Typst (typst-library → hayagriva → citationberg 0.7.0, the latest)
+# and only parses CSL citation styles of the user's own document, in the separate compile process
+# whose watchdog ends a compile that hangs. Drop these once citationberg moves to quick-xml >= 0.41.
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
