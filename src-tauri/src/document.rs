@@ -1121,7 +1121,7 @@ mod tests {
         let files: Vec<&str> = got[0].source.iter().map(|h| h.file.as_str()).collect();
         assert_eq!(files, ["main.typ", "part.typ"], "{:?}", got[0].source);
         assert_eq!(got[0].source[1].line_start, 1);
-        assert!(got[2].source.is_empty());
+        assert_eq!(got[2].source, Vec::new());
         doc.close();
     }
 
