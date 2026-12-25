@@ -133,6 +133,13 @@ pub fn definitions_for(params: &Value) -> Value {
     tools
 }
 
+/// Whether a tool of this name exists.
+pub fn exists(name: &str) -> bool {
+    definitions()
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == name))
+}
+
 /// Whether this `tools/call` runs as an MCP task: only the long
 /// `wait_for_feedback`, and only for clients that declared the extension.
 pub fn runs_as_task(params: &Value) -> bool {

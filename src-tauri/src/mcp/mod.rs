@@ -4,6 +4,8 @@
 //! ([`crate::bridge`]). Requests that do not need a running viewer are answered
 //! by [`handle_static`], so the bridge can reply without launching the app.
 
+#[cfg(test)]
+mod conformance;
 pub mod tasks;
 pub mod text;
 mod tools;
@@ -31,6 +33,7 @@ const FALLBACK_VERSION: &str = "2025-06-18";
 pub const STATELESS_VERSION: &str = "2026-07-28";
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 
 /// JSON-RPC error codes.
 pub mod code {
@@ -130,17 +133,53 @@ fn version_error(req: &Request) -> Option<Value> {
     ))
 }
 
+/// `-32600` for a request with `"id": null`, `-32602` for a 2026-07-28
+/// request without `clientCapabilities` in `_meta` or a call of an unknown tool.
+fn invalid(req: &Request) -> Option<Value> {
+    let error = |code, message: String| Some(response(req.id.clone(), Err((code, message))));
+    if req.id.is_null() {
+        // error responses carry no id when the request's id is unusable
+        return Some(json!({ "jsonrpc": "2.0", "error": {
+            "code": code::INVALID_REQUEST, "message": "request id must not be null" } }));
+    }
+    if request_version(&req.params) == Some(STATELESS_VERSION)
+        && !req
+            .params
+            .pointer("/_meta")
+            .and_then(|m| m.get(tasks::META_CAPABILITIES))
+            .is_some_and(Value::is_object)
+    {
+        return error(
+            code::INVALID_PARAMS,
+            format!("_meta is missing {}", tasks::META_CAPABILITIES),
+        );
+    }
+    if req.method == "tools/call" {
+        let name = req.params.get("name").and_then(Value::as_str);
+        if !name.is_some_and(tools::exists) {
+            return error(
+                code::INVALID_PARAMS,
+                format!("unknown tool: {}", name.unwrap_or("(none)")),
+            );
+        }
+    }
+    None
+}
+
 /// How long clients may cache list results (they only change with an update).
 const LIST_TTL_MS: u64 = 3_600_000;
 
-/// Build the response; 2026-07-28 results carry `resultType`, and list
-/// results the cache hints `ttlMs` and `cacheScope` (required by clients
-/// that validate strictly, e.g. opencode).
+/// Build the response; 2026-07-28 results carry `resultType` and the server's
+/// identity in `_meta`, and list results the cache hints `ttlMs` and
+/// `cacheScope` (required by clients that validate strictly, e.g. opencode).
 pub fn reply(req: &Request, result: RpcResult) -> Value {
     let stateless = request_version(&req.params) == Some(STATELESS_VERSION);
     let result = result.map(|mut v| {
         if stateless && let Some(obj) = v.as_object_mut() {
             obj.entry("resultType").or_insert_with(|| "complete".into());
+            if let Some(meta) = obj.entry("_meta").or_insert_with(|| json!({})).as_object_mut() {
+                meta.entry(META_SERVER).or_insert_with(server_info);
+            }
             let scope = match req.method.as_str() {
                 // the tool list depends on the client's capabilities (tasks)
                 "tools/list" => Some("private"),
@@ -160,7 +199,9 @@ pub fn reply(req: &Request, result: RpcResult) -> Value {
 /// Answer a request that needs no viewer (or has an unsupported version).
 /// `None` = needs the viewer.
 pub fn answer_static(req: &Request) -> Option<Value> {
-    version_error(req).or_else(|| handle_static(&req.method, &req.params).map(|r| reply(req, r)))
+    version_error(req)
+        .or_else(|| invalid(req))
+        .or_else(|| handle_static(&req.method, &req.params).map(|r| reply(req, r)))
 }
 
 /// Handle methods that don't need the viewer. `None` = not a static method.
@@ -189,7 +230,7 @@ pub fn handle_static(method: &str, params: &Value) -> Option<RpcResult> {
             "instructions": text::INSTRUCTIONS,
             "ttlMs": 3_600_000,
             "cacheScope": "public",
-            "_meta": { "io.modelcontextprotocol/serverInfo": server_info() },
+            "_meta": { META_SERVER: server_info() },
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::definitions_for(params) })),
@@ -273,34 +314,23 @@ fn task_request(session: &Session, req: &Request) -> Value {
     let id = tasks::task_id(&req.params).unwrap_or_default();
     let known = match req.method.as_str() {
         "tasks/get" => match session.tasks.get(id) {
-            Some(task) => return response(req.id.clone(), Ok(task)),
+            Some(task) => return reply(req, Ok(task)),
             None => false,
         },
-        "tasks/cancel" => match session.tasks.cancel(id) {
-            tasks::Cancel::Cancelled => true,
-            tasks::Cancel::Finished => {
-                return response(
-                    req.id.clone(),
-                    Err((
-                        code::INVALID_PARAMS,
-                        format!("task {id:?} already finished and cannot be cancelled"),
-                    )),
-                );
-            }
-            tasks::Cancel::Unknown => false,
-        },
+        // a task that finished first is acknowledged too: cancelling is eventually consistent
+        "tasks/cancel" => session.tasks.cancel(id) != tasks::Cancel::Unknown,
         // wait_for_feedback never asks for input; nothing to update
         _ => session.tasks.contains(id),
     };
     let result = if known {
-        Ok(json!({ "resultType": "complete" }))
+        Ok(json!({}))
     } else {
         Err((
             code::INVALID_PARAMS,
             format!("task {id:?} not found (unknown or expired)"),
         ))
     };
-    response(req.id.clone(), result)
+    reply(req, result)
 }
 
 #[cfg(test)]
@@ -655,7 +685,8 @@ mod tests {
         }
         // the task completed with c1, but the client gives up without fetching it
         let cancel = rpc("tasks/cancel", json!({ "taskId": id, "_meta": meta(true) })).await;
-        assert_eq!(cancel["error"]["code"], code::INVALID_PARAMS, "{cancel}");
+        // acknowledged although the task already finished (eventually consistent)
+        assert_eq!(cancel["result"]["resultType"], "complete", "{cancel}");
         let plain = json!({ "name": "wait_for_feedback", "arguments": { "timeout_seconds": 0 } });
         let next = rpc("tools/call", plain).await;
         assert!(text_of(&next).contains("[c1]"), "{next}");
@@ -758,5 +789,44 @@ mod tests {
         }
         doc.submit(vec![crate::feedback::item("c1")]);
         assert!(text_of(&fresh.await.unwrap().unwrap()).contains("[c1]"));
+    }
+
+    #[test]
+    fn rejects_malformed_requests_without_the_viewer() {
+        let answer = |msg: Value| answer_static(&Request::parse(&msg).unwrap()).unwrap();
+        let r = answer(json!({ "jsonrpc": "2.0", "id": null, "method": "tools/list" }));
+        assert_eq!(r["error"]["code"], code::INVALID_REQUEST);
+        assert!(r.get("id").is_none(), "{r}");
+
+        let mut no_caps = meta(false);
+        no_caps.as_object_mut().unwrap().remove(tasks::META_CAPABILITIES);
+        let r = answer(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "_meta": no_caps } }),
+        );
+        assert_eq!(r["error"]["code"], code::INVALID_PARAMS, "{r}");
+
+        for params in [
+            json!({ "name": "nope" }),
+            json!({}),
+            json!({ "name": "nope", "_meta": meta(false) }),
+        ] {
+            let r = answer(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params }));
+            assert_eq!(r["error"]["code"], code::INVALID_PARAMS, "{r}");
+        }
+        // known tools and older clients without _meta go on to the viewer
+        let call = Request::parse(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "viewer_status" } }))
+        .unwrap();
+        assert!(answer_static(&call).is_none());
+    }
+
+    #[test]
+    fn stateless_results_name_the_server() {
+        let req = Request::parse(&json!({ "jsonrpc": "2.0", "id": 1, "method": "prompts/list",
+            "params": { "_meta": meta(false) } }))
+        .unwrap();
+        let r = answer_static(&req).unwrap();
+        assert_eq!(r["result"]["_meta"][META_SERVER]["name"], "pdfnotator");
+        assert!(call("prompts/list", json!({})).get("_meta").is_none());
     }
 }
