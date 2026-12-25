@@ -24,7 +24,10 @@ const DEBOUNCE: Duration = Duration::from_millis(50);
 /// Entry point of `pdfnotator --typst-worker`.
 pub fn run_worker() {
     let stdout: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(std::io::stdout()));
-    serve(std::io::BufReader::new(std::io::stdin()), &stdout);
+    // `stdin().lock()` is not `Send`, and the input is read on its own thread
+    #[allow(unknown_lints, clippy::bufreader_stdin)]
+    let input = std::io::BufReader::new(std::io::stdin());
+    serve(input, &stdout);
 }
 
 enum Msg {
