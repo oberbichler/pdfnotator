@@ -363,16 +363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bstr"
-version = "1.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
-dependencies = [
- "memchr",
- "serde_core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3672,7 +3662,6 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
- "similar",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -3682,7 +3671,6 @@ dependencies = [
  "tokio-stream",
  "tower",
  "typst",
- "typst-ide",
  "typst-kit",
  "typst-layout",
  "typst-pdf",
@@ -4866,15 +4854,6 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
-name = "similar"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
-dependencies = [
- "bstr",
-]
 
 [[package]]
 name = "simplecss"
@@ -6092,25 +6071,6 @@ dependencies = [
  "typst-timing",
  "typst-utils",
  "unicode-math-class",
-]
-
-[[package]]
-name = "typst-ide"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ffbba2bc8bb6b08410e4ee6f8ca04f12e79c9f42d37d03b0776870a8920c08b"
-dependencies = [
- "comemo",
- "ecow",
- "indexmap 2.14.2",
- "rustc-hash",
- "serde",
- "typst",
- "typst-eval",
- "typst-html",
- "typst-layout",
- "typst-utils",
- "unscanny",
 ]
 
 [[package]]

@@ -32,9 +32,7 @@ local-ip-address = "0.6.13"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 typst = "0.15.1"
 typst-pdf = "0.15.1"
-typst-ide = "0.15.1"
 typst-kit = { version = "0.15.1", default-features = false, features = ["embedded-fonts", "scan-fonts", "system-files", "system-packages", "universe-packages", "datetime"] }
-similar = "3"
 typst-layout = "0.15.1"
 comemo = "0.5"
 

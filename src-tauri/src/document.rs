@@ -912,9 +912,13 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(200));
         std::fs::write(&main, "= Two, a longer title").unwrap();
-        assert!(wait_until(|| doc.status().version > v1));
-        let v2 = sink.last(name::PDF_CHANGED).unwrap()["version"].as_u64().unwrap();
-        assert_eq!(v2, doc.status().version);
+        // (macOS may report the file's creation late: an extra compile of the
+        // old content is fine, so wait for the new content, not just a version)
+        assert!(wait_until(|| doc.pdf_bytes(None).is_ok_and(|b| b != one)));
+        let v2 = doc.status().version;
+        assert!(wait_until(|| sink.last(name::PDF_CHANGED).unwrap()["version"]
+            .as_u64()
+            == Some(v2)));
         assert_eq!(
             doc.pdf_bytes(Some(v1)).unwrap(),
             one,
