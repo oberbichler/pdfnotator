@@ -81,7 +81,10 @@ const remoteBackend = {
   openDocument: (_path: string): Promise<number> => Promise.reject(new Error("open files on the computer")),
   closeDocument: (doc: number) => http<void>("POST", `close/${doc}`),
   revealDocument: (_doc: number, _how: RevealHow): Promise<void> => Promise.reject(new Error("desktop only")),
-  readPdf: async (doc: number) => new Uint8Array(await http<ArrayBuffer>("GET", `pdf/${doc}`)),
+  readPdf: async (doc: number, version?: number) =>
+    new Uint8Array(
+      await http<ArrayBuffer>("GET", version === undefined ? `pdf/${doc}` : `pdf/${doc}?v=${version}`),
+    ),
   getStatus: () => http<ServerStatus>("GET", "status"),
   submitFeedback: (doc: number, items: FeedbackPayload[]) => http<void>("POST", `feedback/${doc}`, items),
   setView: (doc: number, page: number, pageCount: number) =>
@@ -96,7 +99,8 @@ const desktopBackend: typeof remoteBackend = {
   openDocument: (path: string) => invoke<number>("open_document", { path }),
   closeDocument: (doc: number) => invoke<void>("close_document", { doc }),
   revealDocument: (doc: number, how: RevealHow) => invoke<void>("reveal_document", { doc, how }),
-  readPdf: async (doc: number) => new Uint8Array(await invoke<ArrayBuffer>("read_pdf", { doc })),
+  readPdf: async (doc: number, version?: number) =>
+    new Uint8Array(await invoke<ArrayBuffer>("read_pdf", { doc, version: version ?? null })),
   getStatus: () => invoke<ServerStatus>("get_status"),
   submitFeedback: (doc: number, items: FeedbackPayload[]) => invoke<void>("submit_feedback", { doc, items }),
   setView: (doc: number, page: number, pageCount: number) =>

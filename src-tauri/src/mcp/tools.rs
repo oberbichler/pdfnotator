@@ -14,7 +14,9 @@ use tokio::sync::Notify;
 
 use std::fmt::Write as _;
 
-use super::text::{closed_note, compile_note, details_content, feedback_content, quit_note, text};
+use super::text::{
+    closed_note, compile_note, details_content, feedback_content, quit_note, text, warning_note,
+};
 use crate::document::{Document, WaitEnd, Waiter};
 use crate::feedback::FeedbackItem;
 use crate::session::Session;
@@ -23,11 +25,11 @@ use crate::session::Session;
 /// aborted wait surfaces as an error, and agents then often stop the loop.
 /// An empty result just tells them to call again.
 const DEFAULT_WAIT: Duration = Duration::from_secs(50);
-const MAX_WAIT: Duration = Duration::from_secs(3600);
+const MAX_WAIT: Duration = Duration::from_hours(1);
 /// Longest wait when running as an MCP task. The client polls, but Copilot
 /// CLI fails a task that is still working after 600 s ("did not complete
 /// before its deadline"), so finish before that with an empty result.
-const TASK_WAIT: Duration = Duration::from_secs(540);
+const TASK_WAIT: Duration = Duration::from_mins(9);
 
 const PATH_PARAM: &str = "Document path, as returned by open_pdf";
 
@@ -38,7 +40,7 @@ pub fn definitions() -> Value {
             "title": "Open in pdfnotator",
             "description": "Open a document in the pdfnotator viewer. Use when the user says 'open in pdfnotator' / \
                 'öffne in pdfnotator' or wants to review a Typst/PDF document. Pass the .typ source: pdfnotator \
-                compiles it on every save, so never run typst compile yourself. Then call wait_for_feedback.",
+                compiles it on every save, so never run typst yourself. Then call wait_for_feedback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -259,7 +261,7 @@ async fn open_pdf(session: &Arc<Session>, args: &Value) -> Result<Vec<Value>, St
         .map_err(|e| e.to_string())??;
     let how = match &opened.source {
         Some(src) => format!(
-            "pdfnotator compiles {} itself (typst watch): just edit the source, the viewer updates automatically.",
+            "pdfnotator compiles {} itself on every save: just edit the source, the viewer updates automatically.",
             src.display()
         ),
         None => {
@@ -331,6 +333,7 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
         .unwrap_or_default();
     doc.agent_message(message, &resolved);
     let error = doc.settle_compile().await;
+    let warning = doc.status().compile_warning;
     let ok = if doc.source().is_some() && error.is_none() {
         " Document compiles fine."
     } else {
@@ -338,9 +341,10 @@ async fn reply(doc: &Document, args: &Value) -> Vec<Value> {
     };
     vec![text(format!(
         "Shown to the user.{ok} Call wait_for_feedback with path \"{}\" immediately without sending a chat message. \
-         Do not end your turn.{}",
+         Do not end your turn.{}{}",
         doc_path(doc),
-        compile_note(error.as_deref())
+        compile_note(error.as_deref()),
+        warning_note(warning.as_deref())
     ))]
 }
 
@@ -400,6 +404,7 @@ fn viewer_status(session: &Session, path: Option<&str>) -> Vec<Value> {
             }
         );
         out.push_str(&compile_note(st.compile_error.as_deref()));
+        out.push_str(&warning_note(st.compile_warning.as_deref()));
     }
     let open: Vec<String> = session.documents().iter().map(|d| doc_path(d)).collect();
     let _ = write!(out, "\nOpen documents ({}):", open.len());

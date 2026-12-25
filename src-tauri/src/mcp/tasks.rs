@@ -21,12 +21,12 @@ pub const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities"
 /// Suggested `tasks/get` interval: comments should reach the agent promptly.
 pub const POLL_INTERVAL_MS: u64 = 1000;
 /// How long a task can be fetched after its wait ended at the latest.
-const KEEP_FINISHED: Duration = Duration::from_secs(600);
+const KEEP_FINISHED: Duration = Duration::from_mins(10);
 /// A working task nobody polled for this long was abandoned (crashed client):
 /// its wait stops, so it cannot take the user's next comments.
 pub const ABANDONED: Duration = Duration::from_secs(30);
 /// Comments in a result nobody fetched within this time go back to the queue.
-pub const UNFETCHED: Duration = Duration::from_secs(60);
+pub const UNFETCHED: Duration = Duration::from_mins(1);
 
 /// Puts the comments of an undelivered result back (see `Document::requeue`).
 pub type Requeue = Box<dyn FnOnce() + Send>;
@@ -321,9 +321,9 @@ mod tests {
     #[test]
     fn formats_timestamps() {
         assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-        let t = UNIX_EPOCH + Duration::from_secs(1_795_336_200); // 2026-11-22 08:30 UTC
+        let t = UNIX_EPOCH + Duration::from_mins(29_922_270); // 2026-11-22 08:30 UTC
         assert_eq!(rfc3339(t), "2026-11-22T08:30:00Z");
-        let leap = UNIX_EPOCH + Duration::from_secs(951_782_400); // 2000-02-29
+        let leap = UNIX_EPOCH + Duration::from_hours(264_384); // 2000-02-29
         assert_eq!(rfc3339(leap), "2000-02-29T00:00:00Z");
     }
 
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn task_lifecycle() {
         let tasks = Tasks::default();
-        let (id, _cancel, created) = tasks.create(Duration::from_secs(60));
+        let (id, _cancel, created) = tasks.create(Duration::from_mins(1));
         assert_eq!(created["resultType"], "task");
         assert_eq!(created["status"], "working");
         assert_eq!(created["ttlMs"], 660_000);
@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_signals_the_work_and_wins_over_a_late_result() {
         let tasks = Tasks::default();
-        let (id, cancel, _) = tasks.create(Duration::from_secs(60));
+        let (id, cancel, _) = tasks.create(Duration::from_mins(1));
         assert_eq!(tasks.cancel(&id), Cancel::Cancelled);
         cancel.notified().await; // permit stored
         let requeued = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn fetched_results_are_delivered_unfetched_ones_go_back() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         tasks.get(&id);
@@ -397,7 +397,7 @@ mod tests {
             "fetched: delivered"
         );
 
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         tasks.release_unfetched(&id);
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn cancelling_a_finished_task_is_refused_but_saves_its_comments() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (flag, requeue) = flagged();
         tasks.complete(&id, json!({}), Some(requeue));
         assert_eq!(tasks.cancel(&id), Cancel::Finished);
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn tracks_how_long_a_working_task_was_not_polled() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         assert!(tasks.idle(&id).unwrap() < Duration::from_secs(1));
         tasks.complete(&id, json!({}), None);
         assert_eq!(tasks.idle(&id), None);
@@ -434,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn fetching_completed_task_signals_settled_immediately() {
         let tasks = Tasks::default();
-        let (id, _, _) = tasks.create(Duration::from_secs(60));
+        let (id, _, _) = tasks.create(Duration::from_mins(1));
         let (_, requeue) = flagged();
         let settled = tasks
             .complete(&id, json!({ "content": [] }), Some(requeue))
@@ -444,7 +444,7 @@ mod tests {
             .await
             .expect("settled must be notified on fetch");
 
-        let (id2, _, _) = tasks.create(Duration::from_secs(60));
+        let (id2, _, _) = tasks.create(Duration::from_mins(1));
         assert!(tasks.complete(&id2, json!({ "content": [] }), None).is_none());
     }
 }

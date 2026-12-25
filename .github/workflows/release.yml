@@ -135,7 +135,7 @@ jobs:
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/oberbichler/scoop-bucket.git" bucket
           cd bucket
           jq --indent 4 --arg v "$version" --arg u "$url" --arg h "$sha" \
-            '.version = $v | .architecture."64bit".url = $u | .architecture."64bit".hash = $h' \
+            '.version = $v | .architecture."64bit".url = $u | .architecture."64bit".hash = $h | del(.notes, .suggest)' \
             bucket/pdfnotator.json > manifest.json
           mv manifest.json bucket/pdfnotator.json
           git config user.name "github-actions[bot]"

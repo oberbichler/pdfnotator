@@ -48,7 +48,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - uses: typst-community/setup-typst@v4
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -80,3 +79,5 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri
+          # quick-xml via Typst's citationberg – see src-tauri/.cargo/audit.toml
+          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195

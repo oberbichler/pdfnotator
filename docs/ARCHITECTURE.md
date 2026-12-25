@@ -17,23 +17,23 @@ and handles all interaction.
 
 ## Backend (`src-tauri/src`)
 
-| Module        | Responsibility                                                                                                                                              |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lib.rs`      | CLI parsing (`--mcp`, `--help`, file argument), single instance hand-over, Tauri setup                                                                      |
-| `session.rs`  | All open documents (tabs) and which agent session (`mcp-session-id`) works on which; routes tool calls                                                      |
-| `document.rs` | One document: `notify` file watcher with debounce, `typst watch`, feedback queue, status snapshot                                                           |
-| `feedback.rs` | `FeedbackItem` and `FeedbackQueue` — the hand-over between UI (producer) and agent (blocking consumer)                                                      |
-| `typst.rs`    | Spawns `typst watch`; `LogParser` turns its stderr into `CompileEvent`s (pure and unit tested)                                                              |
-| `mcp/`        | Transport-independent MCP: protocol negotiation, tools, prompts, tasks, rendering feedback for the agent                                                    |
-| `http.rs`     | axum router: `POST /mcp` (streamable HTTP, JSON responses) and the REST API, Host/Origin guard                                                              |
-| `bridge.rs`   | stdio transport. Answers `initialize`/`server/discover`/`tools/list` locally, forwards tool calls (launching the viewer) and `tasks/*` (never launching it) |
-| `events.rs`   | `EventSink` trait — the session emits UI events without depending on Tauri (tests use a recording sink)                                                     |
-| `commands.rs` | Tauri commands called by the frontend                                                                                                                       |
+| Module        | Responsibility                                                                                                                                                  |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lib.rs`      | CLI parsing (`--mcp`, `--help`, file argument), single instance hand-over, Tauri setup                                                                          |
+| `session.rs`  | All open documents (tabs) and which agent session (`mcp-session-id`) works on which; routes tool calls                                                          |
+| `document.rs` | One document: PDF watcher with debounce, Typst worker and its revisions, feedback queue, status snapshot                                                        |
+| `feedback.rs` | `FeedbackItem` and `FeedbackQueue` — the hand-over between UI (producer) and agent (blocking consumer)                                                          |
+| `compiler/`   | Embedded Typst: `world` (files, packages, fonts), `worker` (the `--typst-worker` process: watch, compile, write revisions), `client` (start, watchdog, restart) |
+| `mcp/`        | Transport-independent MCP: protocol negotiation, tools, prompts, tasks, rendering feedback for the agent                                                        |
+| `http.rs`     | axum router: `POST /mcp` (streamable HTTP, JSON responses) and the REST API, Host/Origin guard                                                                  |
+| `bridge.rs`   | stdio transport. Answers `initialize`/`server/discover`/`tools/list` locally, forwards tool calls (launching the viewer) and `tasks/*` (never launching it)     |
+| `events.rs`   | `EventSink` trait — the session emits UI events without depending on Tauri (tests use a recording sink)                                                         |
+| `commands.rs` | Tauri commands called by the frontend                                                                                                                           |
 
 Design notes:
 
 - **No Tauri in the core.** `Session` only knows `EventSink`, so the whole MCP flow (open → wait → reply) is tested
-  in plain `cargo test`, including real `typst` compiles when the binary is installed.
+  in plain `cargo test`, including real Typst compiles (the tests run the worker inside the test binary).
 - **Blocking waits are cheap.** `wait_for_feedback` parks on a `tokio::sync::Notify`; a short grace period batches
   comments sent in quick succession.
 - **Tool errors are results.** Failures are returned as `isError: true` content (as recommended by the MCP spec), so

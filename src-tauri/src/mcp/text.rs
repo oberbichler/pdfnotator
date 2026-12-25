@@ -113,6 +113,14 @@ pub fn compile_note(error: Option<&str>) -> String {
     })
 }
 
+/// Compile warnings (e.g. a missing font silently replaced) for the agent.
+pub fn warning_note(warning: Option<&str>) -> String {
+    warning.map_or_else(String::new, |w| {
+        let (w, _) = shorten(w, ERROR_LIMIT);
+        format!("\n\nCompile warnings:\n```\n{w}\n```")
+    })
+}
+
 /// How much of a comment to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
@@ -124,7 +132,8 @@ pub enum Detail {
 
 /// Render user feedback for `wait_for_feedback` (compact).
 pub fn feedback_content(items: &[FeedbackItem], status: &DocStatus, image_dir: &Path) -> Vec<Value> {
-    let note = compile_note(status.compile_error.as_deref());
+    let note =
+        compile_note(status.compile_error.as_deref()) + &warning_note(status.compile_warning.as_deref());
     if items.is_empty() {
         let doc = status
             .source
@@ -386,6 +395,7 @@ mod tests {
             path: Some("/d/a.pdf".into()),
             source: Some("/d/a.typ".into()),
             compile_error: None,
+            compile_warning: None,
             version: 1,
             listeners: 0,
             agents: Vec::new(),
