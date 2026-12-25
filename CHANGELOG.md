@@ -33,6 +33,11 @@ All notable changes to this project are documented here. The format is based on
 
 - `PDFNOTATOR_TYPST` – there is no external Typst binary any more.
 
+### Fixed
+
+- opencode 2.6 and other clients that check MCP 2026-07-28 list results strictly can use pdfnotator again: tool,
+  prompt and resource lists now carry the cache hints `ttlMs` and `cacheScope`.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

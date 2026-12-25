@@ -130,12 +130,27 @@ fn version_error(req: &Request) -> Option<Value> {
     ))
 }
 
-/// Build the response; 2026-07-28 results carry `resultType`.
+/// How long clients may cache list results (they only change with an update).
+const LIST_TTL_MS: u64 = 3_600_000;
+
+/// Build the response; 2026-07-28 results carry `resultType`, and list
+/// results the cache hints `ttlMs` and `cacheScope` (required by clients
+/// that validate strictly, e.g. opencode).
 pub fn reply(req: &Request, result: RpcResult) -> Value {
     let stateless = request_version(&req.params) == Some(STATELESS_VERSION);
     let result = result.map(|mut v| {
         if stateless && let Some(obj) = v.as_object_mut() {
             obj.entry("resultType").or_insert_with(|| "complete".into());
+            let scope = match req.method.as_str() {
+                // the tool list depends on the client's capabilities (tasks)
+                "tools/list" => Some("private"),
+                "prompts/list" | "resources/list" | "resources/templates/list" => Some("public"),
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                obj.entry("ttlMs").or_insert_with(|| LIST_TTL_MS.into());
+                obj.entry("cacheScope").or_insert_with(|| scope.into());
+            }
         }
         v
     });
@@ -515,6 +530,25 @@ mod tests {
             Some((json!("wait_for_feedback"), json!("required")))
         );
         assert_eq!(support(false), None);
+    }
+
+    #[test]
+    fn list_results_carry_cache_hints_for_stateless_clients() {
+        for (method, scope) in [
+            ("tools/list", "private"),
+            ("prompts/list", "public"),
+            ("resources/list", "public"),
+            ("resources/templates/list", "public"),
+        ] {
+            let req = Request::parse(&json!({ "jsonrpc": "2.0", "id": 1, "method": method,
+                "params": { "_meta": meta(false) } }))
+            .unwrap();
+            let r = answer_static(&req).unwrap();
+            assert_eq!(r["result"]["ttlMs"], LIST_TTL_MS, "{method}");
+            assert_eq!(r["result"]["cacheScope"], scope, "{method}");
+        }
+        // older clients' results stay as they were
+        assert!(call("tools/list", json!({})).get("cacheScope").is_none());
     }
 
     #[test]
