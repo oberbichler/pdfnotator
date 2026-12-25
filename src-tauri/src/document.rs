@@ -1,7 +1,7 @@
 //! One open document (= one tab): file watching, typst compilation and the
 //! feedback queue between the user and the agent working on it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::anchors::{self, Now};
 use crate::compiler::client::{TypstWorker, WorkerEvent, default_command};
-use crate::compiler::protocol::{Dep, SourceHit, fingerprint};
+use crate::compiler::protocol::{Dep, Mapping, SourceHit, fingerprint};
 use crate::events::{Emitter, name};
 use crate::feedback::{FeedbackItem, FeedbackQueue, LocateRequest, WaitOutcome};
 use crate::paths::DocKind;
@@ -37,6 +38,16 @@ const LEASE_TTL: Duration = Duration::from_mins(2);
 const LOCATE_BUDGET: Duration = Duration::from_secs(2);
 /// Source ranges reported per comment.
 const MAX_SOURCES: usize = 3;
+/// File snapshots kept for following source lines through edits.
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// File contents as compiled, by fingerprint.
+#[derive(Default)]
+struct Snapshots {
+    texts: HashMap<u64, Arc<str>>,
+    order: VecDeque<u64>,
+    bytes: usize,
+}
 
 /// Snapshot of one document for UI and agent.
 #[derive(Debug, Clone, Serialize)]
@@ -105,7 +116,7 @@ struct Inner {
     rev_dir: Option<PathBuf>,
     revisions: VecDeque<Revision>,
     /// Revisions each viewer still shows (desktop, tablets) and when it said so.
-    leases: std::collections::HashMap<String, (Vec<u64>, Instant)>,
+    leases: HashMap<String, (Vec<u64>, Instant)>,
     /// Files the last compile read (also failed ones) and their content then.
     compile_deps: Vec<Dep>,
     compile_error: Option<String>,
@@ -178,6 +189,7 @@ pub struct Document {
     quitting: AtomicBool,
     /// Comments waiting for their source lookup, handled in order.
     locator: Mutex<Option<std::sync::mpsc::Sender<Vec<FeedbackItem>>>>,
+    snapshots: Mutex<Snapshots>,
 }
 
 impl std::fmt::Debug for Document {
@@ -206,6 +218,7 @@ impl Document {
             next_wait: AtomicU64::new(0),
             quitting: AtomicBool::new(false),
             locator: Mutex::new(None),
+            snapshots: Mutex::new(Snapshots::default()),
         })
     }
 
@@ -668,9 +681,11 @@ impl Document {
         let mut comment_hits: Vec<SourceHit> = Vec::new();
         let mut comment_more = 0;
         for req in requests {
-            let Some((hits, more)) = self.lookup(item.page, &req, deadline) else {
+            let Some(found) = self.lookup(item.page, &req, deadline) else {
                 continue;
             };
+            self.keep_snapshots(found.texts);
+            let (hits, more) = (found.hits, found.more);
             match req.shape.and_then(|i| item.shapes.get_mut(i)) {
                 Some(shape) => {
                     for hit in hits {
@@ -699,7 +714,7 @@ impl Document {
         item.source_more = comment_more + u32::try_from(extra).unwrap_or(u32::MAX);
     }
 
-    fn lookup(&self, page: u32, req: &LocateRequest, deadline: Instant) -> Option<(Vec<SourceHit>, u32)> {
+    fn lookup(&self, page: u32, req: &LocateRequest, deadline: Instant) -> Option<Mapping> {
         let (worker, generation, seq) = {
             let inner = self.inner.lock().unwrap();
             // only the revision the user actually saw – never "the newest"
@@ -712,8 +727,56 @@ impl Document {
         };
         let found = ask(&req.query)?;
         match &req.fallback {
-            Some(fallback) if found.0.is_empty() => ask(fallback),
+            Some(fallback) if found.hits.is_empty() => ask(fallback),
             _ => Some(found),
+        }
+    }
+
+    /// Keep file contents as compiled, for following source lines through edits.
+    fn keep_snapshots(&self, texts: std::collections::BTreeMap<u64, String>) {
+        let mut snap = self.snapshots.lock().unwrap();
+        for (hash, text) in texts {
+            if snap.texts.contains_key(&hash) {
+                continue;
+            }
+            snap.bytes += text.len();
+            snap.texts.insert(hash, Arc::from(text));
+            snap.order.push_back(hash);
+        }
+        // oldest first; their comments then report "uncertain"
+        while snap.bytes > MAX_SNAPSHOT_BYTES {
+            let Some(old) = snap.order.pop_front() else { break };
+            if let Some(text) = snap.texts.remove(&old) {
+                snap.bytes -= text.len();
+            }
+        }
+    }
+
+    /// Fill in where each comment's source lines are now. Every file is read
+    /// once, so all comments of one delivery see the same state.
+    pub fn remap_sources(&self, items: &mut [FeedbackItem]) {
+        let snapshots = self.snapshots.lock().unwrap().texts.clone();
+        let mut current: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut remap = |hit: &mut SourceHit| {
+            let Some(path) = hit.path.clone() else {
+                return; // package files are not edited
+            };
+            let now = current
+                .entry(path)
+                .or_insert_with_key(|p| std::fs::read(p).ok().and_then(|b| String::from_utf8(b).ok()))
+                .as_deref()
+                .zip(snapshots.get(&hit.hash))
+                .map_or_else(
+                    || Now::uncertain(hit.line_start, hit.line_end),
+                    |(new, old)| anchors::remap(old, new, hit.line_start, hit.line_end),
+                );
+            hit.now = Some(now);
+        };
+        for item in items {
+            item.source.iter_mut().for_each(&mut remap);
+            for shape in &mut item.shapes {
+                shape.source.iter_mut().for_each(&mut remap);
+            }
         }
     }
 
@@ -1122,6 +1185,64 @@ mod tests {
         assert_eq!(files, ["main.typ", "part.typ"], "{:?}", got[0].source);
         assert_eq!(got[0].source[1].line_start, 1);
         assert_eq!(got[2].source, Vec::new());
+        doc.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_lines_follow_later_edits() {
+        let (doc, _, _dir, root) = typst_doc(&[
+            ("main.typ", "= Title\n#include \"part.typ\"\n"),
+            ("part.typ", "First paragraph.\n\nSecond paragraph.\n"),
+        ]);
+        tokio::task::block_in_place(|| doc.open(&root.join("main.typ"), DocKind::Typst, None)).unwrap();
+        let v = doc.status().version;
+        doc.submit(vec![located("c1", v)]);
+        let mut got = doc
+            .wait_for_feedback(Duration::from_secs(10), &tokio::sync::Notify::new())
+            .await
+            .unwrap();
+        let line_of = |items: &[FeedbackItem], snippet: &str| {
+            items[0]
+                .source
+                .iter()
+                .find(|h| h.snippet == snippet)
+                .map(|h| h.now.map(|n| (n.status, n.line_start)))
+        };
+        doc.remap_sources(&mut got);
+        // the whole page: both paragraphs make one range, lines 1–3
+        assert_eq!(
+            line_of(&got, "First paragraph."),
+            Some(Some((anchors::Status::Exact, 1))),
+            "{:?}",
+            got[0].source
+        );
+        // the agent inserts lines above while the comment waits
+        std::fs::write(
+            root.join("part.typ"),
+            "#set par(justify: true)\n\nFirst paragraph.\n\nSecond paragraph.\n",
+        )
+        .unwrap();
+        doc.remap_sources(&mut got);
+        assert_eq!(
+            line_of(&got, "First paragraph."),
+            Some(Some((anchors::Status::Moved, 3)))
+        );
+        std::fs::write(
+            root.join("part.typ"),
+            "First paragraph.\n\nSecond one, rewritten.\n",
+        )
+        .unwrap();
+        doc.remap_sources(&mut got);
+        assert_eq!(
+            line_of(&got, "First paragraph."),
+            Some(Some((anchors::Status::Edited, 1)))
+        );
+        std::fs::remove_file(root.join("part.typ")).unwrap();
+        doc.remap_sources(&mut got);
+        assert_eq!(
+            line_of(&got, "First paragraph."),
+            Some(Some((anchors::Status::Uncertain, 1)))
+        );
         doc.close();
     }
 

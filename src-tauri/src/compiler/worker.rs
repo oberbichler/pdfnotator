@@ -79,7 +79,7 @@ pub fn serve(input: impl BufRead + Send + 'static, out: &Output) {
             }
             Ok(Msg::Req(Request::Keep { seqs })) => state.keep(&seqs),
             Ok(Msg::Req(Request::Map(req))) => {
-                let (hits, more) = state
+                let found = state
                     .revisions
                     .get(&req.seq)
                     .map(|rev| locate(rev, req.page, req.aspect, &req.query))
@@ -88,8 +88,9 @@ pub fn serve(input: impl BufRead + Send + 'static, out: &Output) {
                     &state.out,
                     &Event::Mapped {
                         id: req.id,
-                        hits,
-                        more,
+                        hits: found.hits,
+                        more: found.more,
+                        texts: found.texts.into_iter().collect(),
                     },
                 );
             }

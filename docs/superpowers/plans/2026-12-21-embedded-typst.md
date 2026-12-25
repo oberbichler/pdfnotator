@@ -136,7 +136,7 @@ Verhalten: Nach `Open` → `ProjectWorld`; überwacht die Ordner der Abhängigke
 
 **Files:** Create `src-tauri/src/anchors.rs`; Modify `document.rs` (Kette aus `deps` jeder Kompilierung + Plattenstand), `mcp/text.rs`, `mcp/tools.rs` (`get_comments` rechnet neu).
 
-- [ ] Tests aller Status; Mehrdeutigkeit → `uncertain`; Eigenschaftstest prüft Position; BOM/CRLF; Budget < 10 ms bei 10 000 Zeilen.
+- [x] `src-tauri/src/anchors.rs`: Schnappschuss (vom Worker mit dem Zuordnungsergebnis geliefert, inhaltsadressiert, max. 64 MB) gegen den aktuellen Stand per Patience-Diff; „moved“ nur, wenn Zeilen mit Kontext oder allein in beiden Ständen genau einmal vorkommen. Abweichung vom Spec: ein Diff Schnappschuss → aktueller Stand statt einer Kette von Zwischenständen. Tests: alle Status, Mehrdeutigkeit, BOM/CRLF, Eigenschaftstest (3000 zufällige Edits), 10 000 Zeilen, Ende zu Ende im Dokument.
 
 ### Task 11: Ende zu Ende, Release 0.11.0
 

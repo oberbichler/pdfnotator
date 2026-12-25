@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format is based on
   a bibliography) points at the call that produced it, text shown twice (table of contents, running header) is marked
   as such, and package internals point the agent at the call in your document. The lookup uses exactly the version
   the user saw when marking, even if the document recompiled meanwhile.
+- Source lines follow the agent's own edits: when a comment is fetched (or looked up again with `get_comments`),
+  its lines are given as they are now – unchanged, `moved` (with the old lines), `edited` or `deleted` since the
+  comment. Where repeated lines make the position ambiguous, pdfnotator says so instead of guessing.
 
 ### Changed
 

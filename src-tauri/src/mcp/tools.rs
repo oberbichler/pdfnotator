@@ -292,7 +292,7 @@ async fn wait_for_feedback(
         .min(MAX_WAIT);
     let path = doc_path(doc);
     let only = |s: String| (vec![text(s)], Vec::new());
-    let items = match doc.wait_for_feedback_as(timeout, cancel, waiter).await {
+    let mut items = match doc.wait_for_feedback_as(timeout, cancel, waiter).await {
         Ok(items) => items,
         Err(WaitEnd::Quit) => return only(quit_note(&path)),
         Err(WaitEnd::Closed) => return only(closed_note(&path)),
@@ -310,6 +310,7 @@ async fn wait_for_feedback(
         Err(WaitEnd::Cancelled) => return only("Cancelled.".into()),
         Err(WaitEnd::TimedOut) => Vec::new(),
     };
+    doc.remap_sources(&mut items);
     let status = doc.status();
     let has_images = items.iter().any(|i| i.image.is_some());
     let content = if has_images {
@@ -357,7 +358,8 @@ async fn get_comments(doc: &Document, args: &Value) -> Result<Vec<Value>, String
     if ids.is_empty() {
         return Err("pass the comment ids, e.g. {\"ids\": [\"c3\"]}".into());
     }
-    let found = doc.delivered(&ids);
+    let mut found = doc.delivered(&ids);
+    doc.remap_sources(&mut found); // current line numbers on every call
     if found.is_empty() {
         return Err(format!(
             "no delivered comments with ids {ids:?} for {}",

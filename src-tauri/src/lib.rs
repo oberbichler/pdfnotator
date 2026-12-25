@@ -16,6 +16,7 @@
 // are for its developers and link the private modules
 #![allow(rustdoc::private_intra_doc_links)]
 
+mod anchors;
 #[cfg(test)]
 mod bench;
 mod bridge;
