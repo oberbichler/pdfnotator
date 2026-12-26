@@ -21,14 +21,14 @@ tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 axum = "0.8"
 base64 = "0.23"
-notify = "8"
+notify = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 similar = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 uuid = { version = "1", features = ["v4"] }
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 local-ip-address = "0.6.13"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 typst = "0.15.1"
