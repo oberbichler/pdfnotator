@@ -201,13 +201,14 @@ impl App for Session {
 mod tests {
     use std::path::PathBuf;
 
-    use notator_core::McpServer;
-    use notator_core::protocol::Request;
+    use notator_core::protocol::{Request, STATELESS_VERSION};
+    use notator_core::testkit::assert_conformance;
     use notator_core::text::{closed_note, quit_note};
+    use notator_core::{McpServer, tasks};
 
     use super::*;
     use crate::events::{RecordingSink, name};
-    use crate::feedback::item;
+    use crate::feedback::{FeedbackKind, item};
 
     /// `tools/call` through the core's server; the result (or the error).
     async fn call(server: &Arc<McpServer<Session>>, client: Option<&str>, params: &Value) -> Value {
@@ -258,6 +259,57 @@ mod tests {
     #[test]
     fn spec_is_valid() {
         assert_eq!(SPEC.validate(), Ok(()));
+    }
+
+    /// pdfnotator's own results, checked against the official MCP schema as
+    /// strict clients such as opencode do.
+    #[tokio::test]
+    async fn results_match_the_mcp_schema() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let session = Session::new(0);
+        let server = McpServer::new(session.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let file = pdf(&dir, "a.pdf");
+        let path = file.to_str().unwrap();
+        let rpc = |name: &str, arguments: Value| {
+            let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": name,
+                "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
+                    "io.modelcontextprotocol/clientInfo": { "name": "strict-client", "version": "1" },
+                    tasks::META_CAPABILITIES: { "elicitation": { "form": {} } },
+                },
+            } });
+            let server = server.clone();
+            async move { server.handle(Some("agent"), &msg).await.unwrap() }
+        };
+        let check = |r: &Value| {
+            assert_conformance(r, "CallToolResultResponse");
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        };
+
+        check(&rpc("open_pdf", json!({ "path": path })).await);
+
+        let mut area = item("c1");
+        area.kind = FeedbackKind::Area;
+        area.rect = Some([0.1, 0.2, 0.3, 0.4]);
+        area.image = Some(PNG.into());
+        area.preview = Some(PNG.into());
+        session.documents()[0].submit(vec![area]);
+        let r = rpc("wait_for_feedback", json!({ "path": path, "timeout_seconds": 0 })).await;
+        check(&r);
+        let content = r["result"]["content"].as_array().unwrap();
+        assert!(content.iter().any(|c| c["type"] == "image"), "{r}");
+
+        check(
+            &rpc(
+                "reply",
+                json!({ "path": path, "message": "done", "resolved_ids": ["c1"] }),
+            )
+            .await,
+        );
+        check(&rpc("viewer_status", json!({ "path": path })).await);
     }
 
     fn pdf(dir: &tempfile::TempDir, file: &str) -> PathBuf {

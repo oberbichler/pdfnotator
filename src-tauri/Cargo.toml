@@ -39,6 +39,8 @@ typst-layout = "0.15.1"
 comemo = "0.5"
 
 [dev-dependencies]
+# the example app and the MCP schema checks
+notator-core = { path = "../../notator-core", features = ["testkit"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
