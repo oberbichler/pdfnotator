@@ -1,9 +1,9 @@
 //! Path handling for documents passed in by agents and the CLI; the generic
-//! parts come from notator-core.
+//! parts come from nitkit.
 
 use std::path::Path;
 
-pub use notator_core::paths::{absolutize, normalize};
+pub use nitkit::paths::{absolutize, normalize};
 
 /// Kind of document the viewer can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

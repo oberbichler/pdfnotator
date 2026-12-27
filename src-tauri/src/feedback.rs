@@ -1,5 +1,5 @@
 //! Comments created in the viewer. The review channel that hands them to the
-//! agent comes from notator-core.
+//! agent comes from nitkit.
 
 use serde::{Deserialize, Serialize};
 

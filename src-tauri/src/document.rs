@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use notator_core::review::{Channel, OnChange};
+use nitkit::review::{Channel, OnChange};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde_json::json;
@@ -794,9 +794,9 @@ impl Document {
         &self,
         timeout: Duration,
         cancel: &tokio::sync::Notify,
-    ) -> Result<Vec<FeedbackItem>, notator_core::review::WaitEnd> {
+    ) -> Result<Vec<FeedbackItem>, nitkit::review::WaitEnd> {
         self.channel
-            .wait_as(timeout, cancel, notator_core::review::Waiter::default())
+            .wait_as(timeout, cancel, nitkit::review::Waiter::default())
             .await
     }
 
@@ -842,7 +842,7 @@ mod tests {
     use super::*;
     use crate::events::RecordingSink;
     use crate::feedback::item;
-    use notator_core::review::WaitEnd;
+    use nitkit::review::WaitEnd;
 
     fn doc() -> (Arc<Document>, Arc<RecordingSink>) {
         let sink = Arc::new(RecordingSink::default());

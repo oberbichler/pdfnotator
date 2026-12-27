@@ -4,9 +4,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use notator_core::RpcResult;
-use notator_core::protocol::code;
-use notator_core::text::{save_png, shorten, text};
+use nitkit::RpcResult;
+use nitkit::protocol::code;
+use nitkit::text::{save_png, shorten, text};
 use serde_json::{Value, json};
 
 use crate::anchors::{Now, Status};

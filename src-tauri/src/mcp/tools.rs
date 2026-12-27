@@ -1,10 +1,10 @@
 //! pdfnotator's own MCP tool `open_pdf`; the standard tools come from
-//! notator-core.
+//! nitkit.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use notator_core::text::text;
+use nitkit::text::text;
 use serde_json::{Value, json};
 
 use super::text::compile_note;

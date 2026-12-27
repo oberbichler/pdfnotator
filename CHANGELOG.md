@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
-- The agent connection comes from notator-core 0.1.0, shared with the other notator apps; no change in behaviour.
+- The agent connection comes from nitkit 0.1.0, shared with the other notator apps; no change in behaviour.
 
 ## [0.11.1] - 2026-12-25
 

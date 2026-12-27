@@ -1,5 +1,5 @@
 //! Application state: all open documents (tabs). The agent sessions talking
-//! to them are tracked by notator-core's `McpServer` (see [`crate::app`]).
+//! to them are tracked by nitkit's `McpServer` (see [`crate::app`]).
 //!
 //! Tool calls are routed by the document `path` they pass, never by the agent
 //! session: several chats can share one MCP connection (VS Code runs one

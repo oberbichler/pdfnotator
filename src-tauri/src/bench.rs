@@ -1,5 +1,5 @@
 //! Performance benchmarks for pdfnotator's part of the agent pipeline (the
-//! bridge, the server and the review channel are benchmarked in notator-core).
+//! bridge, the server and the review channel are benchmarked in nitkit).
 //!
 //! Run in release mode for accurate numbers:
 //! `cargo test --release --manifest-path src-tauri/Cargo.toml bench:: -- --ignored --nocapture --test-threads=1`
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::json;
 
-use notator_core::McpServer;
+use nitkit::McpServer;
 
 use crate::events::{RecordingSink, name};
 use crate::feedback::{FeedbackKind, item};

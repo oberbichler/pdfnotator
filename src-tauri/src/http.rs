@@ -1,4 +1,4 @@
-//! Local HTTP server: MCP over streamable HTTP from notator-core on `/mcp`,
+//! Local HTTP server: MCP over streamable HTTP from nitkit on `/mcp`,
 //! plus a small REST API on `/api/*`.
 //!
 //! Only loopback clients are served: the core's router guards `/mcp` and the
@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use notator_core::{McpServer, mcp_router};
+use nitkit::{McpServer, mcp_router};
 use serde::Deserialize;
 use serde_json::json;
 

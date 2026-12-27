@@ -1,13 +1,13 @@
-//! pdfnotator as an app of notator-core: its static description ([`SPEC`])
+//! pdfnotator as an app of nitkit: its static description ([`SPEC`])
 //! and the runtime side – the open documents ([`Session`]), each with its
 //! review channel ([`Document`]), and the comments ([`FeedbackItem`]).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use notator_core::review::Channel;
-use notator_core::text::image_dir;
-use notator_core::{App, AppSpec, BoxFuture, CallCtx, Comment, Doc, ReplyNotes, Texts, ToolPolicy};
+use nitkit::review::Channel;
+use nitkit::text::image_dir;
+use nitkit::{App, AppSpec, BoxFuture, CallCtx, Comment, Doc, ReplyNotes, Texts, ToolPolicy};
 use serde_json::{Value, json};
 
 use crate::document::Document;
@@ -201,10 +201,10 @@ impl App for Session {
 mod tests {
     use std::path::PathBuf;
 
-    use notator_core::protocol::{Request, STATELESS_VERSION};
-    use notator_core::testkit::assert_conformance;
-    use notator_core::text::{closed_note, quit_note};
-    use notator_core::{McpServer, tasks};
+    use nitkit::protocol::{Request, STATELESS_VERSION};
+    use nitkit::testkit::assert_conformance;
+    use nitkit::text::{closed_note, quit_note};
+    use nitkit::{McpServer, tasks};
 
     use super::*;
     use crate::events::{RecordingSink, name};
@@ -228,7 +228,7 @@ mod tests {
     }
 
     /// The agent surface is byte for byte what pdfnotator 0.11.1 had before it
-    /// used notator-core: tool definitions (with and without the tasks
+    /// used nitkit: tool definitions (with and without the tasks
     /// extension), instructions, prompts and the notes ending a wait.
     #[test]
     fn spec_matches_previous_behaviour() {
@@ -240,7 +240,7 @@ mod tests {
             .iter()
             .map(|e| {
                 let req = Request::parse(&e["request"]).unwrap();
-                json!({ "request": e["request"], "response": notator_core::answer_static(&SPEC, &req).unwrap() })
+                json!({ "request": e["request"], "response": nitkit::answer_static(&SPEC, &req).unwrap() })
             })
             .collect();
         let surface = json!({

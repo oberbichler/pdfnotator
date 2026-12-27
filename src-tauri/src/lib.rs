@@ -5,7 +5,7 @@
 //! - [`session`]: all open documents (tabs) and which agent works on which
 //! - [`document`]: one document — file watching, typst compilation, feedback queue
 //! - [`feedback`]: comments and the queue handing them to the agent
-//! - [`app`]: pdfnotator as an app of notator-core, which provides MCP, the
+//! - [`app`]: pdfnotator as an app of nitkit, which provides MCP, the
 //!   `--mcp` stdio bridge and the standard tools
 //! - [`mcp`]: the tool `open_pdf`, the agent texts and the rendering of feedback
 //! - [`http`]: loopback HTTP server (MCP endpoint + REST API)
@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use app::SPEC;
-use notator_core::McpServer;
+use nitkit::McpServer;
 use session::Session;
 
 const HELP: &str = "\
@@ -91,7 +91,7 @@ pub fn run() {
     match Cli::parse(std::env::args().skip(1)) {
         Cli::Help => println!("{HELP}"),
         Cli::Version => println!("pdfnotator {}", env!("CARGO_PKG_VERSION")),
-        Cli::Mcp => notator_core::bridge::run(&SPEC),
+        Cli::Mcp => nitkit::bridge::run(&SPEC),
         Cli::TypstWorker => compiler::worker::run_worker(),
         Cli::Viewer { file } => run_viewer(port, file),
     }
@@ -113,7 +113,7 @@ fn run_viewer(port: u16, file: Option<String>) {
     let server = McpServer::new(session.clone());
     let exit_server = server.clone();
     // a fresh start: agents may restart the app again
-    let _ = std::fs::remove_file(notator_core::paths::closed_marker(SPEC.name, port));
+    let _ = std::fs::remove_file(nitkit::paths::closed_marker(SPEC.name, port));
     let signalled = Arc::new(AtomicBool::new(false));
     let exit_signalled = signalled.clone();
     let server_drained: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
@@ -191,7 +191,7 @@ fn run_viewer(port: u16, file: Option<String>) {
             // closing the window or ⌘Q ends the review; a signal (update, logout) does not
             let by_user = !exit_signalled.load(Ordering::SeqCst);
             if by_user {
-                let _ = std::fs::write(notator_core::paths::closed_marker(SPEC.name, port), b"");
+                let _ = std::fs::write(nitkit::paths::closed_marker(SPEC.name, port), b"");
             }
             exit_remote.stop();
             exit_server.shutdown(by_user);
