@@ -3373,6 +3373,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 [[package]]
 name = "nitkit"
 version = "0.1.0"
+source = "git+https://github.com/oberbichler/nitkit?tag=v0.1.0#62fc355d48702ef44f95b7ed6587cbad0a179b2f"
 dependencies = [
  "axum",
  "base64 0.23.1",

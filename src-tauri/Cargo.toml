@@ -16,7 +16,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-nitkit = { path = "../../nitkit", features = ["tauri"] }
+nitkit = { git = "https://github.com/oberbichler/nitkit", tag = "v0.1.0", features = ["tauri"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
@@ -40,7 +40,7 @@ comemo = "0.5"
 
 [dev-dependencies]
 # the example app and the MCP schema checks
-nitkit = { path = "../../nitkit", features = ["testkit"] }
+nitkit = { git = "https://github.com/oberbichler/nitkit", tag = "v0.1.0", features = ["testkit"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

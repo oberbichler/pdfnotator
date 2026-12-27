@@ -8,7 +8,14 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
-- The agent connection comes from nitkit 0.1.0, shared with the other notator apps; no change in behaviour.
+- The agent connection comes from [nitkit](https://github.com/oberbichler/nitkit) 0.1.0, shared with the other notator
+  apps. Tools and agent texts are unchanged.
+
+### Fixed
+
+- On Windows, `open_pdf` starts the viewer again when it is not running: a closed port there times out instead of
+  refusing the connection, which the bridge took for a busy viewer.
+- Comments taken for a `wait_for_feedback` result are queued again if the connection drops before they are sent.
 
 ## [0.11.1] - 2026-12-25
 
