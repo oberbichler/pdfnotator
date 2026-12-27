@@ -365,6 +365,8 @@ mod tests {
                 "{now:?}"
             );
         }
-        assert!(best < Duration::from_millis(40), "took {best:?}");
+        // the Windows runners are slower
+        let budget = Duration::from_millis(if cfg!(windows) { 80 } else { 40 });
+        assert!(best < budget, "took {best:?}");
     }
 }

@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -3370,6 +3371,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nitkit"
+version = "0.1.0"
+source = "git+https://github.com/oberbichler/nitkit?tag=v0.1.0#62fc355d48702ef44f95b7ed6587cbad0a179b2f"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "futures-util",
+ "jsonschema",
+ "serde_json",
+ "tauri",
+ "tokio",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3814,8 +3831,8 @@ dependencies = [
  "base64 0.23.1",
  "comemo",
  "http-body-util",
- "jsonschema",
  "local-ip-address",
+ "nitkit",
  "notify",
  "proptest",
  "qrcode",

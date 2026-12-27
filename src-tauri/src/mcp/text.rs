@@ -4,10 +4,11 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use base64::Engine as _;
+use nitkit::RpcResult;
+use nitkit::protocol::code;
+use nitkit::text::{save_png, shorten, text};
 use serde_json::{Value, json};
 
-use super::{RpcResult, code};
 use crate::anchors::{Now, Status};
 use crate::compiler::protocol::{RefKind, SourceHit};
 use crate::document::DocStatus;
@@ -21,23 +22,6 @@ and the handled ids → `wait_for_feedback` again, until the user says they are 
 Never end your turn or post chat status messages while looping — always call `wait_for_feedback` directly. \
 Feedback is compact by default; call `get_comments` only when you need full quotes, surrounding page text or \
 full-resolution screenshots.";
-
-/// Result of a wait that ended because pdfnotator quit.
-pub fn quit_note(path: &str) -> String {
-    format!(
-        "pdfnotator was quit (e.g. for an update). Call wait_for_feedback again with path \"{path}\" immediately \
-         without sending a chat message — that restarts pdfnotator and reopens the document. Do not end your turn; \
-         stop only if the user said they are done."
-    )
-}
-
-/// Result of a wait that ended because the user closed the document or pdfnotator.
-pub fn closed_note(path: &str) -> String {
-    format!(
-        "The user closed {path} in pdfnotator. The review is finished — stop calling wait_for_feedback. If \
-         the user asks to continue later, call open_pdf again."
-    )
-}
 
 const REVIEW_PROMPT: &str = "\
 Open {FILE} in pdfnotator (call `open_pdf` with the absolute path of the .typ source if there is one) and \
@@ -77,10 +61,6 @@ pub fn review_prompt(params: &Value) -> RpcResult {
     }))
 }
 
-pub fn text(s: impl Into<String>) -> Value {
-    json!({ "type": "text", "text": s.into() })
-}
-
 /// Warning appended to tool results while the document does not compile.
 /// Default limits keep tool results small; `get_comments` returns everything.
 const QUOTE_LIMIT: usize = 400;
@@ -88,25 +68,6 @@ const AREA_TEXT_LIMIT: usize = 200;
 const SHAPE_TEXT_LIMIT: usize = 80;
 const ERROR_LIMIT: usize = 1500;
 const SNIPPET_LIMIT: usize = 60;
-
-/// Shorten `s` to about `limit` characters (at a word boundary). Returns the
-/// text and whether it was cut.
-pub fn shorten(s: &str, limit: usize) -> (String, bool) {
-    if s.chars().count() <= limit {
-        return (s.to_owned(), false);
-    }
-    let cut: String = s.chars().take(limit).collect();
-    // break after the last whitespace in the second half (as a char position:
-    // `&nbsp;` and other spaces are several bytes long)
-    let cut = cut
-        .char_indices()
-        .enumerate()
-        .filter(|&(n, (_, c))| n > limit / 2 && c.is_whitespace())
-        .last()
-        .map_or(cut.as_str(), |(_, (i, _))| &cut[..i]);
-    let rest = s.chars().count() - cut.chars().count();
-    (format!("{} … [+{rest} chars]", cut.trim_end()), true)
-}
 
 /// Warning appended to tool results while the document does not compile.
 pub fn compile_note(error: Option<&str>) -> String {
@@ -454,29 +415,10 @@ fn has_sources(items: &[FeedbackItem]) -> bool {
         .any(|i| !i.source.is_empty() || i.shapes.iter().any(|s| !s.source.is_empty()))
 }
 
-fn save_png(b64: &str, id: &str, dir: &Path, overwrite: bool) -> Option<std::path::PathBuf> {
-    let file = dir.join(format!("{}.png", sanitize(id)));
-    if !overwrite && file.is_file() {
-        return Some(file);
-    }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    if !dir.is_dir() {
-        std::fs::create_dir_all(dir).ok()?;
-    }
-    std::fs::write(&file, bytes).ok()?;
-    Some(file)
-}
-
-/// Ids come from the UI; never let them escape the image directory.
-fn sanitize(id: &str) -> String {
-    id.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(64)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::*;
     use crate::feedback::item;
 
@@ -586,20 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn shortens_at_word_boundaries() {
-        assert_eq!(shorten("short", 10), ("short".into(), false));
-        let (s, cut) = shorten("alpha beta gamma delta", 12);
-        assert!(cut);
-        assert_eq!(s, "alpha beta … [+12 chars]");
-        let (s, _) = shorten("ääääääääää", 4); // multi-byte safe
-        assert!(s.starts_with("ääää"));
-        // multibyte whitespace (&nbsp;) in the first half must not be mistaken for second half
-        let (s, cut) = shorten("ää\u{a0}bbbbbbbbbb", 8);
-        assert!(cut);
-        assert!(s.starts_with("ää\u{a0}bbbbb"));
-    }
-
-    #[test]
     fn details_content_reuses_cached_png_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut area = item("c8");
@@ -614,35 +542,10 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"CACHED");
     }
 
-    proptest::proptest! {
-        #[test]
-        fn shorten_never_panics_on_arbitrary_unicode(s in "\\PC{0,300}", limit in 1usize..100) {
-            let (out, cut) = shorten(&s, limit);
-            if cut {
-                proptest::prop_assert!(out.contains("… [+"));
-            } else {
-                proptest::prop_assert_eq!(out, s);
-            }
-        }
-
-        #[test]
-        fn sanitize_stays_within_directory_and_length(id in "\\PC{0,200}") {
-            let clean = sanitize(&id);
-            proptest::prop_assert!(clean.len() <= 64);
-            proptest::prop_assert!(!clean.contains('/') && !clean.contains('\\') && !clean.contains(".."));
-        }
-    }
-
     #[test]
     fn compile_errors_are_capped() {
         let note = compile_note(Some(&"x".repeat(5000)));
         assert!(note.len() < 1700);
-    }
-
-    #[test]
-    fn image_ids_cannot_escape_directory() {
-        assert_eq!(sanitize("../../etc/passwd"), "etcpasswd");
-        assert_eq!(sanitize("c-1_x"), "c-1_x");
     }
 
     fn shape(kind: ShapeKind) -> FeedbackShape {
