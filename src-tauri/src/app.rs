@@ -253,7 +253,8 @@ mod tests {
             &format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION")),
             "\"version\": \"0.11.1\"",
         );
-        assert_eq!(actual, FIXTURE);
+        // Git may check the fixture out with CRLF on Windows
+        assert_eq!(actual, FIXTURE.replace("\r\n", "\n"));
     }
 
     #[test]
