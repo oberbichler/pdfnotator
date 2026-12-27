@@ -3,10 +3,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use notator_core::review::{Channel, OnChange};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use serde_json::json;
@@ -16,7 +17,7 @@ use crate::anchors::{self, Now};
 use crate::compiler::client::{TypstWorker, WorkerEvent, default_command};
 use crate::compiler::protocol::{Dep, Mapping, SourceHit, fingerprint};
 use crate::events::{Emitter, name};
-use crate::feedback::{FeedbackItem, FeedbackQueue, LocateRequest, WaitOutcome};
+use crate::feedback::{FeedbackItem, LocateRequest};
 use crate::paths::DocKind;
 
 /// Identifier of a document/tab, stable for the lifetime of the app.
@@ -79,23 +80,6 @@ pub struct Opened {
     pub compile_error: Option<String>,
 }
 
-/// Why `wait_for_feedback` returned without comments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WaitEnd {
-    TimedOut,
-    /// The user closed the tab: the review is over.
-    Closed,
-    /// pdfnotator quit (update, restart, logout) — not a sign the review is over.
-    Quit,
-    /// A newer `wait_for_feedback` for this document took over: from the
-    /// same agent session (`by` is `None`) or from another one (its name, or
-    /// "another agent").
-    Superseded {
-        by: Option<String>,
-    },
-    Cancelled,
-}
-
 /// One successful compile of a `.typ` document.
 #[derive(Debug, Clone)]
 struct Revision {
@@ -125,18 +109,6 @@ struct Inner {
     page_count: u32,
 }
 
-/// Called whenever the document's status changed (to refresh the UI).
-pub type OnChange = Arc<dyn Fn() + Send + Sync>;
-
-/// Who is waiting in `wait_for_feedback`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Waiter {
-    /// Agent session id.
-    pub client: Option<String>,
-    /// Agent name for the UI.
-    pub name: Option<String>,
-}
-
 /// Shared state for a document's single debounced file-reload worker thread.
 #[derive(Debug, Default)]
 struct ReloadState {
@@ -148,28 +120,10 @@ struct ReloadState {
     stopped: bool,
 }
 
-/// Removes a waiter when its wait ends (also if the call is dropped) and emits
-/// one consistent status update after both `listeners` and `waiters` are updated.
-struct WaiterGuard<'a> {
-    doc: &'a Document,
-    token: u64,
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.doc.waiters.lock().unwrap().retain(|(t, _)| *t != self.token);
-        self.doc.changed();
-    }
-}
-
-/// Delivered comments kept for `get_comments` (newest last).
-const HISTORY_LIMIT: usize = 200;
-
 pub struct Document {
     pub id: DocId,
-    pub feedback: FeedbackQueue,
-    /// Comments already handed to the agent, so it can fetch full details later.
-    history: Mutex<std::collections::VecDeque<FeedbackItem>>,
+    /// Review channel between the user and the agent.
+    pub channel: Channel<FeedbackItem>,
     inner: Mutex<Inner>,
     emitter: Arc<Emitter>,
     on_change: OnChange,
@@ -180,13 +134,6 @@ pub struct Document {
     compile_wait: (Mutex<u64>, Condvar),
     /// Async compile notification for `settle_compile`.
     compile_tx: watch::Sender<u64>,
-    /// Agents in `wait_for_feedback`, oldest first, with a token per wait.
-    waiters: Mutex<Vec<(u64, Waiter)>>,
-    /// The newest wait's agent: who superseded the older ones.
-    latest_waiter: Mutex<Waiter>,
-    next_wait: AtomicU64,
-    /// Closed because the app quits, not because the user closed the tab.
-    quitting: AtomicBool,
     /// Comments waiting for their source lookup, handled in order.
     locator: Mutex<Option<std::sync::mpsc::Sender<Vec<FeedbackItem>>>>,
     snapshots: Mutex<Snapshots>,
@@ -204,8 +151,7 @@ impl Document {
     pub fn new(id: DocId, emitter: Arc<Emitter>, on_change: OnChange) -> Arc<Self> {
         Arc::new(Self {
             id,
-            feedback: FeedbackQueue::default(),
-            history: Mutex::default(),
+            channel: Channel::new(id, emitter.clone(), on_change.clone()),
             inner: Mutex::new(Inner::default()),
             emitter,
             on_change,
@@ -213,10 +159,6 @@ impl Document {
             reload: Arc::new((Mutex::new(ReloadState::default()), Condvar::new())),
             compile_wait: (Mutex::new(0), Condvar::new()),
             compile_tx: watch::channel(0).0,
-            waiters: Mutex::default(),
-            latest_waiter: Mutex::default(),
-            next_wait: AtomicU64::new(0),
-            quitting: AtomicBool::new(false),
             locator: Mutex::new(None),
             snapshots: Mutex::new(Snapshots::default()),
         })
@@ -231,20 +173,19 @@ impl Document {
             compile_error: inner.compile_error.clone(),
             compile_warning: inner.compile_warning.clone(),
             version: self.version.load(Ordering::SeqCst),
-            listeners: self.feedback.listeners(),
+            listeners: self.channel.listeners(),
             agents: {
                 let mut names: Vec<String> = self
-                    .waiters
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|(_, w)| w.name.clone())
+                    .channel
+                    .waiters()
+                    .into_iter()
+                    .filter_map(|w| w.name)
                     .collect();
                 names.sort();
                 names.dedup();
                 names
             },
-            pending: self.feedback.len(),
+            pending: self.channel.pending(),
             current_page: inner.current_page,
             page_count: inner.page_count,
         }
@@ -824,7 +765,7 @@ impl Document {
             for item in &mut items {
                 item.locate.clear();
             }
-            self.feedback.push(items);
+            self.channel.push(items);
             self.changed();
             return;
         }
@@ -838,7 +779,7 @@ impl Document {
                     for item in &mut items {
                         doc.locate(item);
                     }
-                    doc.feedback.push(items);
+                    doc.channel.push(items);
                     doc.changed();
                 }
             });
@@ -847,95 +788,33 @@ impl Document {
         let _ = tx.send(items);
     }
 
-    /// Block until the user sends feedback, `timeout` elapses, the tab is
-    /// closed, `cancel` fires or a newer wait for this document starts.
+    /// Wait for comments as an anonymous agent (for tests).
     #[cfg(test)]
     pub async fn wait_for_feedback(
         &self,
         timeout: Duration,
         cancel: &tokio::sync::Notify,
-    ) -> Result<Vec<FeedbackItem>, WaitEnd> {
-        self.wait_for_feedback_as(timeout, cancel, Waiter::default())
+    ) -> Result<Vec<FeedbackItem>, notator_core::review::WaitEnd> {
+        self.channel
+            .wait_as(timeout, cancel, notator_core::review::Waiter::default())
             .await
-    }
-
-    /// Block until the user sends feedback, `timeout` elapses, the tab is
-    /// closed, `cancel` fires or a newer wait for this document starts.
-    /// `waiter` is the agent (shown in the UI; tells a superseded wait whether
-    /// another agent took over).
-    pub async fn wait_for_feedback_as(
-        &self,
-        timeout: Duration,
-        cancel: &tokio::sync::Notify,
-        waiter: Waiter,
-    ) -> Result<Vec<FeedbackItem>, WaitEnd> {
-        let token = self.next_wait.fetch_add(1, Ordering::SeqCst);
-        *self.latest_waiter.lock().unwrap() = waiter.clone();
-        self.waiters.lock().unwrap().push((token, waiter.clone()));
-        let guard = WaiterGuard { doc: self, token };
-        let outcome = self.feedback.wait(timeout, cancel, || self.changed()).await;
-        // WaiterGuard::drop removes the waiter and emits one consistent status update
-        drop(guard);
-        let items = match outcome {
-            WaitOutcome::Items(items) => items,
-            WaitOutcome::TimedOut => return Err(WaitEnd::TimedOut),
-            WaitOutcome::Closed if self.quitting.load(Ordering::SeqCst) => return Err(WaitEnd::Quit),
-            WaitOutcome::Closed => return Err(WaitEnd::Closed),
-            WaitOutcome::Superseded => {
-                let latest = self.latest_waiter.lock().unwrap().clone();
-                let by = (latest.client != waiter.client)
-                    .then(|| latest.name.unwrap_or_else(|| "another agent".to_owned()));
-                return Err(WaitEnd::Superseded { by });
-            }
-            WaitOutcome::Cancelled => return Err(WaitEnd::Cancelled),
-        };
-        {
-            let mut history = self.history.lock().unwrap();
-            history.extend(items.iter().cloned());
-            let excess = history.len().saturating_sub(HISTORY_LIMIT);
-            history.drain(..excess);
-        }
-        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
-        self.emitter
-            .emit(name::FEEDBACK_DELIVERED, json!({ "doc": self.id, "ids": ids }));
-        Ok(items)
-    }
-
-    /// Put comments back that were handed out but never reached the agent
-    /// (an MCP task result nobody fetched). They come before newer comments.
-    pub fn requeue(&self, items: Vec<FeedbackItem>) {
-        if items.is_empty() || self.feedback.is_closed() {
-            return;
-        }
-        self.feedback.push_front(items);
-        self.changed();
-    }
-
-    /// Delivered comments with these ids (latest version of each), in the requested order.
-    pub fn delivered(&self, ids: &[String]) -> Vec<FeedbackItem> {
-        let history = self.history.lock().unwrap();
-        ids.iter()
-            .filter_map(|id| history.iter().rev().find(|i| &i.id == id).cloned())
-            .collect()
-    }
-
-    /// Show an agent message in the UI and mark comments as resolved.
-    pub fn agent_message(&self, message: &str, resolved: &[String]) {
-        self.emitter.emit(
-            name::AGENT_MESSAGE,
-            json!({ "doc": self.id, "message": message, "resolved": resolved }),
-        );
     }
 
     /// Stop because the app quits: waiting agents are told to come back.
     pub fn quit(&self) {
-        self.quitting.store(true, Ordering::SeqCst);
-        self.close();
+        self.channel.quit();
+        self.stop();
     }
 
-    /// Stop watching and release waiting agents.
+    /// Stop watching and release waiting agents: the review is over.
     pub fn close(&self) {
-        self.feedback.close();
+        self.channel.close();
+        self.stop();
+    }
+
+    /// Stop the document's background work: Typst, the file watcher, the
+    /// source lookups and the reload worker.
+    fn stop(&self) {
         {
             let mut inner = self.inner.lock().unwrap();
             Self::stop_typst(&mut inner);
@@ -963,6 +842,7 @@ mod tests {
     use super::*;
     use crate::events::RecordingSink;
     use crate::feedback::item;
+    use notator_core::review::WaitEnd;
 
     fn doc() -> (Arc<Document>, Arc<RecordingSink>) {
         let sink = Arc::new(RecordingSink::default());
@@ -1023,7 +903,7 @@ mod tests {
                     .await
             })
         };
-        while doc.feedback.listeners() == 0 {
+        while doc.channel.listeners() == 0 {
             tokio::task::yield_now().await;
         }
         doc.close();
@@ -1272,7 +1152,7 @@ mod tests {
     async fn requeued_comments_come_first() {
         let (doc, _) = doc();
         doc.submit(vec![item("c2")]);
-        doc.requeue(vec![item("c1")]);
+        doc.channel.requeue(vec![item("c1")]);
         let items = doc
             .wait_for_feedback(Duration::from_secs(1), &tokio::sync::Notify::new())
             .await

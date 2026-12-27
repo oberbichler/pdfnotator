@@ -7,7 +7,7 @@ and handles all interaction.
 ```
  ┌──────────────┐  stdio (JSON-RPC)   ┌──────────────────┐   HTTP (loopback)    ┌───────────────────────────┐
  │  AI agent    │ ──────────────────▶ │ pdfnotator --mcp │ ───────────────────▶ │  PDFnotator app           │
- │ (Copilot, …) │ ◀────────────────── │  (bridge.rs)     │ ◀─────────────────── │  http.rs → mcp/ → session │
+ │ (Copilot, …) │ ◀────────────────── │  (notator-core)  │ ◀─────────────────── │  http.rs → mcp/ → session │
  └──────────────┘                     └──────────────────┘   launches on demand └─────────────┬─────────────┘
                                                                                                │ Tauri events / commands
                                                                                      ┌─────────▼─────────┐
@@ -20,15 +20,15 @@ and handles all interaction.
 | Module        | Responsibility                                                                                                                                                                                                                 |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `lib.rs`      | CLI parsing (`--mcp`, `--help`, file argument), single instance hand-over, Tauri setup                                                                                                                                         |
-| `session.rs`  | All open documents (tabs) and which agent session (`mcp-session-id`) works on which; routes tool calls                                                                                                                         |
-| `document.rs` | One document: PDF watcher with debounce, Typst worker and its revisions, feedback queue, status snapshot                                                                                                                       |
+| `app.rs`      | pdfnotator as an app of notator-core: `AppSpec`, `App`/`Doc`/`Comment` impls; the core provides MCP, tasks, the `--mcp` stdio bridge and the standard tools                                                                    |
+| `session.rs`  | All open documents (tabs); resolves the document a tool call names by its `path`                                                                                                                                               |
+| `document.rs` | One document: PDF watcher with debounce, Typst worker and its revisions, review channel, status snapshot                                                                                                                       |
 | `anchors.rs`  | Where a comment's source lines are now: snapshot vs. current file, statuses exact / moved / edited / deleted / uncertain                                                                                                       |
-| `feedback.rs` | `FeedbackItem` and `FeedbackQueue` — the hand-over between UI (producer) and agent (blocking consumer)                                                                                                                         |
+| `feedback.rs` | `FeedbackItem` – a comment as the UI sends it                                                                                                                                                                                  |
 | `compiler/`   | Embedded Typst: `world` (files, packages, fonts), `worker` (the `--typst-worker` process: watch, compile, write revisions), `client` (start, watchdog, restart), `locate` (PDF position → source lines of a compiled revision) |
-| `mcp/`        | Transport-independent MCP: protocol negotiation, tools, prompts, tasks, rendering feedback for the agent                                                                                                                       |
-| `http.rs`     | axum router: `POST /mcp` (streamable HTTP, JSON responses) and the REST API, Host/Origin guard                                                                                                                                 |
-| `bridge.rs`   | stdio transport. Answers `initialize`/`server/discover`/`tools/list` locally, forwards tool calls (launching the viewer) and `tasks/*` (never launching it)                                                                    |
-| `events.rs`   | `EventSink` trait — the session emits UI events without depending on Tauri (tests use a recording sink)                                                                                                                        |
+| `mcp/`        | The tool `open_pdf`, the agent texts (instructions, review prompt) and rendering feedback for the agent                                                                                                                        |
+| `http.rs`     | axum router: notator-core's `POST /mcp` merged with the REST API, both behind the core's Host/Origin guard                                                                                                                     |
+| `events.rs`   | pdfnotator's UI event names; `EventSink` and `Emitter` come from notator-core (tests use a recording sink)                                                                                                                     |
 | `commands.rs` | Tauri commands called by the frontend                                                                                                                                                                                          |
 
 Design notes:
@@ -40,7 +40,7 @@ Design notes:
 - **Tool errors are results.** Failures are returned as `isError: true` content (as recommended by the MCP spec), so
   the agent can read and react to them.
 - **Waits as tasks.** Clients that declare the MCP Tasks extension on a request get `wait_for_feedback` as a task
-  (`mcp/tasks.rs`) and poll `tasks/get`; the wait runs on its own tokio task and can last much longer (up to 9 min,
+  (in notator-core) and poll `tasks/get`; the wait runs on its own tokio task and can last much longer (up to 9 min,
   below Copilot CLI's 10-min task deadline), because no request timeout applies. Tasks live in the viewer; the bridge remembers the ones it saw created and, if the viewer
   is gone, answers `tasks/get` with the same "pdfnotator was quit — wait again" result as an interrupted wait.
 - **Seamless reload.** The watcher debounces events and waits for a stable file size before telling the UI.

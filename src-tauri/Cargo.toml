@@ -16,6 +16,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+notator-core = { path = "../../notator-core", features = ["tauri"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
@@ -43,7 +44,6 @@ tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 proptest = "1"
-jsonschema = { version = "0.67", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -467,7 +467,7 @@ mod tests {
         let item = json!([{ "id": "c1", "kind": "general", "page": 0, "comment": "from the iPad" }]);
         let r = send(&app, post(format!("/remote/feedback/{}", doc.id), item)).await;
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
-        assert_eq!(doc.feedback.len(), 1);
+        assert_eq!(doc.channel.pending(), 1);
 
         let r = send(
             &app,

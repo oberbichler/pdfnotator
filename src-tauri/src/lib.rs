@@ -5,9 +5,10 @@
 //! - [`session`]: all open documents (tabs) and which agent works on which
 //! - [`document`]: one document — file watching, typst compilation, feedback queue
 //! - [`feedback`]: comments and the queue handing them to the agent
-//! - [`mcp`]: MCP protocol (tools, prompts, rendering of feedback)
+//! - [`app`]: pdfnotator as an app of notator-core, which provides MCP, the
+//!   `--mcp` stdio bridge and the standard tools
+//! - [`mcp`]: the tool `open_pdf`, the agent texts and the rendering of feedback
 //! - [`http`]: loopback HTTP server (MCP endpoint + REST API)
-//! - [`bridge`]: `--mcp` stdio transport that launches the viewer on demand
 //! - [`commands`]: Tauri commands for the UI
 //! - [`remote`]: optional LAN server that shows the UI on a tablet (pen annotation)
 
@@ -17,9 +18,9 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 mod anchors;
+mod app;
 #[cfg(test)]
 mod bench;
-mod bridge;
 mod commands;
 mod compiler;
 mod document;
@@ -36,10 +37,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use app::SPEC;
+use notator_core::McpServer;
 use session::Session;
-
-/// Port of the local HTTP server (override with `PDFNOTATOR_PORT`).
-pub const DEFAULT_PORT: u16 = 4747;
 
 const HELP: &str = "\
 PDFnotator — PDF viewer for pair-designing Typst documents with AI agents
@@ -84,21 +84,14 @@ impl Cli {
     }
 }
 
-fn port() -> u16 {
-    std::env::var("PDFNOTATOR_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_PORT)
-}
-
 /// Application entry point.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let port = port();
+    let port = SPEC.port();
     match Cli::parse(std::env::args().skip(1)) {
         Cli::Help => println!("{HELP}"),
         Cli::Version => println!("pdfnotator {}", env!("CARGO_PKG_VERSION")),
-        Cli::Mcp => bridge::run(port),
+        Cli::Mcp => notator_core::bridge::run(&SPEC),
         Cli::TypstWorker => compiler::worker::run_worker(),
         Cli::Viewer { file } => run_viewer(port, file),
     }
@@ -115,9 +108,12 @@ fn run_viewer(port: u16, file: Option<String>) {
     }
 
     let session = Session::new(port);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let exit_session = session.clone();
+    let server = McpServer::new(session.clone());
+    let exit_server = server.clone();
     // a fresh start: agents may restart the app again
-    let _ = std::fs::remove_file(paths::closed_marker(port));
+    let _ = std::fs::remove_file(notator_core::paths::closed_marker(SPEC.name, port));
     let signalled = Arc::new(AtomicBool::new(false));
     let exit_signalled = signalled.clone();
     let server_drained: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
@@ -146,7 +142,7 @@ fn run_viewer(port: u16, file: Option<String>) {
         .setup(move |app| {
             session.set_sink(Arc::new(app.handle().clone()));
             match listener {
-                Ok(listener) => serve(&session, listener, server_drained)?,
+                Ok(listener) => serve(&server, listener, server_drained)?,
                 Err(e) => {
                     *server_drained.0.lock().unwrap() = true;
                     server_drained.1.notify_all();
@@ -195,10 +191,10 @@ fn run_viewer(port: u16, file: Option<String>) {
             // closing the window or ⌘Q ends the review; a signal (update, logout) does not
             let by_user = !exit_signalled.load(Ordering::SeqCst);
             if by_user {
-                let _ = std::fs::write(paths::closed_marker(port), b"");
+                let _ = std::fs::write(notator_core::paths::closed_marker(SPEC.name, port), b"");
             }
             exit_remote.stop();
-            exit_session.shutdown(by_user);
+            exit_server.shutdown(by_user);
             // let the HTTP server flush the woken responses to waiting agents
             let (lock, cv) = &*exit_drained;
             let guard = lock.lock().unwrap();
@@ -209,17 +205,18 @@ fn run_viewer(port: u16, file: Option<String>) {
 }
 
 fn serve(
-    session: &Arc<Session>,
+    server: &Arc<McpServer<Session>>,
     listener: TcpListener,
     drained: Arc<(Mutex<bool>, Condvar)>,
 ) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
-    let session = session.clone();
-    let mut shutdown = session.shutdown_signal();
+    let server = server.clone();
+    let session = server.app().clone();
+    let mut shutdown = server.shutdown_signal();
     tauri::async_runtime::spawn(async move {
         let result = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => {
-                axum::serve(listener, http::router(session.clone()))
+                axum::serve(listener, http::router(server))
                     .with_graceful_shutdown(async move {
                         let _ = shutdown.wait_for(|v| *v).await;
                     })
