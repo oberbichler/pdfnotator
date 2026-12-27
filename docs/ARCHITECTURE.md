@@ -31,22 +31,22 @@ and handles all interaction.
 | `events.rs`   | pdfnotator's UI event names; `EventSink` and `Emitter` come from notator-core (tests use a recording sink)                                                                                                                     |
 | `commands.rs` | Tauri commands called by the frontend                                                                                                                                                                                          |
 
-Design notes:
+Design notes (the agent loop, MCP, tasks and the stdio bridge live in notator-core, which also holds their tests):
 
-- **No Tauri in the core.** `Session` only knows `EventSink`, so the whole MCP flow (open → wait → reply) is tested
+- **No Tauri in the session.** `Session` only knows `EventSink`, so the whole MCP flow (open → wait → reply) is tested
   in plain `cargo test`, including real Typst compiles (the tests run the worker inside the test binary).
-- **Blocking waits are cheap.** `wait_for_feedback` parks on a `tokio::sync::Notify`; a short grace period batches
-  comments sent in quick succession.
-- **Tool errors are results.** Failures are returned as `isError: true` content (as recommended by the MCP spec), so
-  the agent can read and react to them.
+- **Blocking waits are cheap.** `wait_for_feedback` (in notator-core) parks on a `tokio::sync::Notify`; a short grace
+  period batches comments sent in quick succession.
+- **Tool errors are results.** Failures (from notator-core and from `open_pdf`) are returned as `isError: true`
+  content (as recommended by the MCP spec), so the agent can read and react to them.
 - **Waits as tasks.** Clients that declare the MCP Tasks extension on a request get `wait_for_feedback` as a task
   (in notator-core) and poll `tasks/get`; the wait runs on its own tokio task and can last much longer (up to 9 min,
   below Copilot CLI's 10-min task deadline), because no request timeout applies. Tasks live in the viewer; the bridge remembers the ones it saw created and, if the viewer
   is gone, answers `tasks/get` with the same "pdfnotator was quit — wait again" result as an interrupted wait.
 - **Seamless reload.** The watcher debounces events and waits for a stable file size before telling the UI.
-- **Many agents, many documents.** The stdio bridge sends its own `mcp-session-id`, so each agent session is bound to
-  the document it opened. Because one VS Code window shares a single MCP server process between chats, tool results
-  also ask the agent to pass the document `path` explicitly — that always wins over the session binding.
+- **Many agents, many documents.** The stdio bridge (in notator-core) sends its own `mcp-session-id`, which names the
+  agent in the UI. Because one VS Code window shares a single MCP server process between chats, calls are routed by
+  the document `path`, never by the session, and tool results ask the agent to pass it along.
 
 ## Frontend (`src`)
 
@@ -75,8 +75,10 @@ hidden on the page and only shown while selected in the sidebar.
 
 ## Testing
 
-- `cargo test` — unit and integration tests for parser, queue, session (temp dirs, real file watching, real typst),
-  MCP handling, HTTP router (via `tower::ServiceExt`) and the stdio bridge against a live server.
+- `cargo test` — unit and integration tests for parser, session (temp dirs, real file watching, real typst), the
+  agent surface (byte for byte against 0.11.1), pdfnotator's tool results through notator-core's server (also
+  against the official MCP schema) and the HTTP router (via `tower::ServiceExt`). The review channel, tasks, the MCP
+  protocol and the stdio bridge are tested in notator-core.
 - `npm test` — Vitest: geometry, comment rules, store, actions (with mocked backend), composer and status in jsdom,
   and a locale validator that checks every language for missing keys, plural categories, placeholders and product
   names.

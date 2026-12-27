@@ -3,13 +3,11 @@
 //! review channel ([`Document`]), and the comments ([`FeedbackItem`]).
 
 use std::fmt::Write as _;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use notator_core::review::Channel;
 use notator_core::text::image_dir;
-use notator_core::{App, AppSpec, CallCtx, Comment, Doc, ReplyNotes, Texts, ToolPolicy};
+use notator_core::{App, AppSpec, BoxFuture, CallCtx, Comment, Doc, ReplyNotes, Texts, ToolPolicy};
 use serde_json::{Value, json};
 
 use crate::document::Document;
@@ -17,9 +15,6 @@ use crate::feedback::FeedbackItem;
 use crate::mcp::{text, tools};
 use crate::paths;
 use crate::session::Session;
-
-/// The `BoxFuture` of the core's traits.
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What agents see of pdfnotator.
 pub static SPEC: AppSpec = AppSpec {
@@ -191,9 +186,11 @@ impl App for Session {
     ) -> BoxFuture<'a, Result<Vec<Value>, String>> {
         let session = self.this();
         Box::pin(async move {
-            match (name, session) {
-                ("open_pdf", Some(session)) => tools::open_pdf(&session, &args).await,
-                (_, None) => Err("pdfnotator is shutting down".into()),
+            match name {
+                "open_pdf" => match session {
+                    Some(session) => tools::open_pdf(&session, &args).await,
+                    None => Err("pdfnotator is shutting down".into()),
+                },
                 _ => Err(format!("unknown tool: {name}")),
             }
         })
@@ -256,6 +253,11 @@ mod tests {
             "\"version\": \"0.11.1\"",
         );
         assert_eq!(actual, FIXTURE);
+    }
+
+    #[test]
+    fn spec_is_valid() {
+        assert_eq!(SPEC.validate(), Ok(()));
     }
 
     fn pdf(dir: &tempfile::TempDir, file: &str) -> PathBuf {

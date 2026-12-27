@@ -1,8 +1,8 @@
 //! Local HTTP server: MCP over streamable HTTP from notator-core on `/mcp`,
 //! plus a small REST API on `/api/*`.
 //!
-//! Only loopback clients are served: the core guards `/mcp`, and the API is
-//! guarded with the same layer (`Host` and `Origin` are validated to defend
+//! Only loopback clients are served: the core's router guards `/mcp` and the
+//! API it serves alongside (`Host` and `Origin` are validated to defend
 //! against DNS-rebinding attacks from web pages).
 
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use notator_core::{McpServer, guard_layer, mcp_router};
+use notator_core::{McpServer, mcp_router};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -27,7 +27,7 @@ pub fn router(server: Arc<McpServer<Session>>) -> Router {
         .route("/api/status", get(status))
         .route("/api/open", post(open))
         .with_state(server.app().clone());
-    mcp_router(server).merge(api.layer(guard_layer()))
+    mcp_router(server, api)
 }
 
 async fn status(State(session): State<AppState>) -> impl IntoResponse {
@@ -89,7 +89,7 @@ mod tests {
             .body(Body::empty());
         assert_eq!(send(&app, req.unwrap()).await.0, StatusCode::FORBIDDEN);
 
-        // the API is merged into the core's router: it needs its own guard
+        // the API is guarded like `/mcp`
         let req = axum::http::Request::post("/api/open")
             .header(header::HOST, "127.0.0.1:4747")
             .header(header::ORIGIN, "https://evil.com")
